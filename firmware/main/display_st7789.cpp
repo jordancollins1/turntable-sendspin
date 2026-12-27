@@ -38,6 +38,8 @@ static constexpr int LCD_GAP_Y = 35;
 
 static esp_lcd_panel_handle_t s_panel = nullptr;
 static uint16_t* s_fb = nullptr;
+static uint16_t* s_dma_strip = nullptr;
+static constexpr int DMA_STRIP_ROWS = 20;
 
 // Helper: convert 8-bit RGB to byte-swapped RGB565 for SPI ST7789
 static constexpr uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
@@ -422,11 +424,15 @@ static void render_frame(float spin_angle) {
 static void display_task(void*) {
     float angle = 0.0f;
     while (true) {
-        if (s_panel && s_fb) {
+        if (s_panel && s_fb && s_dma_strip) {
             angle += 0.25f;
             if (angle > 6.28318f) angle -= 6.28318f;
             render_frame(angle);
-            esp_lcd_panel_draw_bitmap(s_panel, 0, 0, LCD_W, LCD_H, s_fb);
+            for (int y = 0; y < LCD_H; y += DMA_STRIP_ROWS) {
+                int rows = std::min(DMA_STRIP_ROWS, LCD_H - y);
+                memcpy(s_dma_strip, s_fb + y * LCD_W, static_cast<size_t>(rows * LCD_W) * sizeof(uint16_t));
+                esp_lcd_panel_draw_bitmap(s_panel, 0, y, LCD_W, y + rows, s_dma_strip);
+            }
         }
         vTaskDelay(pdMS_TO_TICKS(100)); // Smooth 10 FPS VU + spinning vinyl
     }
@@ -476,14 +482,14 @@ void display_st7789_init() {
     bus_cfg.miso_io_num = -1;
     bus_cfg.quadwp_io_num = -1;
     bus_cfg.quadhd_io_num = -1;
-    bus_cfg.max_transfer_sz = LCD_W * LCD_H * 2 + 64;
+    bus_cfg.max_transfer_sz = LCD_W * DMA_STRIP_ROWS * 2 + 64;
     ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &bus_cfg, SPI_DMA_CH_AUTO));
 
     esp_lcd_panel_io_handle_t io_handle = nullptr;
     esp_lcd_panel_io_spi_config_t io_cfg{};
     io_cfg.dc_gpio_num = PIN_DC;
     io_cfg.cs_gpio_num = PIN_CS;
-    io_cfg.pclk_hz = 40 * 1000 * 1000;
+    io_cfg.pclk_hz = 20 * 1000 * 1000;
     io_cfg.lcd_cmd_bits = 8;
     io_cfg.lcd_param_bits = 8;
     io_cfg.spi_mode = 0;
@@ -507,7 +513,9 @@ void display_st7789_init() {
     if (!s_fb) {
         s_fb = static_cast<uint16_t*>(calloc(LCD_W * LCD_H, sizeof(uint16_t)));
     }
+    s_dma_strip = static_cast<uint16_t*>(
+        heap_caps_malloc(LCD_W * DMA_STRIP_ROWS * sizeof(uint16_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
 
-    ESP_LOGI(TAG, "1.9\" ST7789 initialized (320x170 landscape, SPI2 40MHz)");
+    ESP_LOGI(TAG, "1.9\" ST7789 initialized (320x170 landscape, SPI2 20MHz DMA)");
     xTaskCreatePinnedToCore(display_task, "st7789_ui", 4096, nullptr, 2, nullptr, 1);
 }
