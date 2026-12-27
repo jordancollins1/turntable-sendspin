@@ -11,8 +11,8 @@ from FreeCAD import Vector
 OUTER_W = 86.0          # X width (slimmed down without corner screw bosses!)
 OUTER_D = 64.0          # Y depth (front=0, rear=OUTER_D)
 FRONT_TOE_H = 5.5       # Crisp vertical front nose (no fragile knife edge)
-FRONT_H = 29.5          # Z height at top of 50-deg tilted screen bezel
-REAR_H = 31.0           # Z height at rear wall (completely smooth, seamless top!)
+FRONT_H = 30.5          # Dead-flat top (prints cleanly with zero overhangs > 40 deg!)
+REAR_H = 30.5           # Completely smooth, seamless flat top
 TILT_DEG = 50.0         # 50-deg backward tilt (40-deg viewing angle from horizontal)
 WALL = 2.4              # Main shell wall thickness
 LID_THICK = 2.2         # Bottom lid thickness
@@ -375,13 +375,24 @@ obj_lid.Shape = bottom_lid
 
 doc.recompute()
 
-out_dir = r"C:\Users\Jordan\.gemini\antigravity\scratch\esp32-turntable-sendspin\cad"
+out_dir = r"C:\Users\Jordan\.gemini\antigravity\scratch\turntable-sendspin\cad"
 os.makedirs(out_dir, exist_ok=True)
-Mesh.export([obj_body], os.path.join(out_dir, "enclosure_body.stl"))
+
+# Pre-orient housing FLAT ON ITS REAR WALL (y=OUTER_D -> z=0) so Bambu Studio prints it
+# with huge bed adhesion and ZERO overhangs > 40 deg (no supports needed!).
+housing_print = housing.copy()
+housing_print.rotate(Vector(0, 0, 0), Vector(1, 0, 0), -90.0)
+bb_p = housing_print.BoundBox
+housing_print.translate(Vector(-bb_p.XMin, -bb_p.YMin, -bb_p.ZMin))
+obj_body_print = doc.addObject("Part::Feature", "Enclosure_Body_PrintOrientation")
+obj_body_print.Shape = housing_print
+doc.recompute()
+
+Mesh.export([obj_body_print], os.path.join(out_dir, "enclosure_body.stl"))
 Mesh.export([obj_lid], os.path.join(out_dir, "enclosure_bottom.stl"))
 
-sec_cutter = Part.makeBox(OUTER_W / 2.0, OUTER_D + 10.0, REAR_H + 10.0, Vector(-2.0, -5.0, -2.0))
-section_compound = Part.makeCompound([housing.cut(sec_cutter), bottom_lid.cut(sec_cutter)])
-section_compound.exportStep(os.path.join(out_dir, "enclosure_section.step"))
+# Also remove temp print-oriented object so the assembly STEP/FCStd stays assembled!
+doc.removeObject("Enclosure_Body_PrintOrientation")
+doc.recompute()
 
 result = Part.makeCompound([housing, bottom_lid])
