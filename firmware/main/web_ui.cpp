@@ -117,6 +117,10 @@ button.danger{background:#472222;color:#ffb4ae;border:1px solid #6b2f2f}
       <div><label>Silence Timeout (ms)</label><input id="absent_hold_ms" type="number" step="500"></div>
       <div><label>Screen Brightness (%)</label><input id="brightness" type="range" min="5" max="100"></div>
     </div>
+    <div class="two">
+      <div><label>Screen X Offset (px)</label><input id="gap_x" type="number" min="0" max="120"></div>
+      <div><label>Screen Y Offset (px)</label><input id="gap_y" type="number" min="0" max="120"></div>
+    </div>
     <label class="chk"><input type="checkbox" id="flip_display"> Flip ST7789 180&deg;</label>
     <label class="chk"><input type="checkbox" id="invert_colors"> Invert IPS Colors</label>
   </section>
@@ -166,7 +170,7 @@ function toast(m){const t=$('toast');t.textContent=m;t.style.display='block';set
 async function loadConfig(){
   const r=await fetch('/api/config');const c=await r.json();
   ['wifi_ssid','device_name','mdns_host','codec','sendspin_port','sendspin_server_url',
-   'threshold_dbfs','present_hold_ms','absent_hold_ms','brightness',
+   'threshold_dbfs','present_hold_ms','absent_hold_ms','brightness','gap_x','gap_y',
    'shazam_url','recognize_interval_s','ha_url','ha_webhook_id','ha_script_entity'].forEach(k=>{if($(k))$(k).value=c[k]??''});
   $('flip_display').checked=!!c.flip_display;
   $('invert_colors').checked=!!c.invert_colors;
@@ -206,6 +210,8 @@ async function saveConfig(reboot){
     present_hold_ms:Number($('present_hold_ms').value),
     absent_hold_ms:Number($('absent_hold_ms').value),
     brightness:Number($('brightness').value),
+    gap_x:Number($('gap_x').value)||0,
+    gap_y:Number($('gap_y').value)||0,
     flip_display:$('flip_display').checked,
     invert_colors:$('invert_colors').checked,
     shazam_url:$('shazam_url').value.trim(),
@@ -338,6 +344,8 @@ static esp_err_t handle_get_config(httpd_req_t* req) {
     doc["ha_webhook_id"] = cfg.ha_webhook_id;
     doc["ha_script_entity"] = cfg.ha_script_entity;
     doc["brightness"] = cfg.brightness;
+    doc["gap_x"] = cfg.gap_x;
+    doc["gap_y"] = cfg.gap_y;
     doc["flip_display"] = cfg.flip_display;
     doc["invert_colors"] = cfg.invert_colors;
     return send_json(req, doc);
@@ -384,12 +392,14 @@ static esp_err_t handle_post_config(httpd_req_t* req) {
     }
 
     if (doc["brightness"].is<uint8_t>()) next.brightness = doc["brightness"].as<uint8_t>();
+    if (doc["gap_x"].is<int16_t>()) next.gap_x = doc["gap_x"].as<int16_t>();
+    if (doc["gap_y"].is<int16_t>()) next.gap_y = doc["gap_y"].as<int16_t>();
     if (doc["flip_display"].is<bool>()) next.flip_display = doc["flip_display"].as<bool>();
     if (doc["invert_colors"].is<bool>()) next.invert_colors = doc["invert_colors"].as<bool>();
 
     bool ok = app_config_save(next);
     if (ok) {
-        display_st7789_apply_settings(next.brightness, next.flip_display, next.invert_colors);
+        display_st7789_apply_settings(next.brightness, next.flip_display, next.invert_colors, next.gap_x, next.gap_y);
     }
 
     bool need_reboot = doc["reboot"].as<bool>() ||

@@ -132,7 +132,7 @@ static bool fetch_and_decode_art(const std::string& art_url) {
     jcfg.outbuf_size = ART_RGB565_BYTES;
     jcfg.out_format = JPEG_IMAGE_FORMAT_RGB565;
     jcfg.out_scale = JPEG_IMAGE_SCALE_0;
-    jcfg.flags.swap_color_bytes = 1; // Big-endian RGB565 directly for SPI ST7789
+    jcfg.flags.swap_color_bytes = 0; // Native little-endian RGB565 for LVGL 9 (swapped on SPI flush)
 
     esp_jpeg_image_output_t outimg{};
     err = esp_jpeg_decode(&jcfg, &outimg);

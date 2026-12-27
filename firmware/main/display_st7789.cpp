@@ -11,12 +11,14 @@
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_vendor.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "lvgl.h"
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
 #include <cstring>
 #include <string>
 
@@ -33,408 +35,539 @@ static constexpr gpio_num_t PIN_BL   = GPIO_NUM_9;
 // 1.9" ST7789V2 panel in landscape (320 x 170)
 static constexpr int LCD_W = 320;
 static constexpr int LCD_H = 170;
-static constexpr int LCD_GAP_X = 0;
-static constexpr int LCD_GAP_Y = 35;
+static constexpr int LV_BUF_LINES = 24;
+static constexpr int ART_CARD_SZ = 144; // Fits cleanly with 13px top/bottom breathing room!
+static constexpr int EQ_BARS = 10;
 
 static esp_lcd_panel_handle_t s_panel = nullptr;
-static uint16_t* s_fb = nullptr;
-static uint16_t* s_dma_strip = nullptr;
-static constexpr int DMA_STRIP_ROWS = 20;
+static SemaphoreHandle_t s_lv_mutex = nullptr;
+static lv_display_t* s_disp = nullptr;
 
-// Helper: convert 8-bit RGB to byte-swapped RGB565 for SPI ST7789
-static constexpr uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
-    uint16_t c = static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
-    return static_cast<uint16_t>((c >> 8) | (c << 8));
-}
+// Material You UI widgets
+static lv_obj_t* s_scr = nullptr;
+static lv_obj_t* s_art_card = nullptr;
+static lv_obj_t* s_art_img = nullptr;
+static lv_obj_t* s_vinyl_wrap = nullptr;
+static lv_obj_t* s_vinyl_label = nullptr;
+static lv_obj_t* s_vinyl_dot = nullptr;
 
-// Warm vinyl color palette
-static constexpr uint16_t COL_BG      = rgb565(14, 16, 18);
-static constexpr uint16_t COL_CARD    = rgb565(26, 29, 33);
-static constexpr uint16_t COL_BORDER  = rgb565(48, 52, 58);
-static constexpr uint16_t COL_GOLD    = rgb565(233, 180, 76);
-static constexpr uint16_t COL_INK     = rgb565(248, 245, 239);
-static constexpr uint16_t COL_MUTED   = rgb565(155, 152, 146);
-static constexpr uint16_t COL_GREEN   = rgb565(117, 214, 154);
-static constexpr uint16_t COL_RED     = rgb565(239, 119, 112);
-static constexpr uint16_t COL_BLUE    = rgb565(100, 175, 245);
-static constexpr uint16_t COL_VINYL   = rgb565(24, 24, 26);
-static constexpr uint16_t COL_GROOVE  = rgb565(45, 45, 50);
+static lv_obj_t* s_pill = nullptr;
+static lv_obj_t* s_pill_dot = nullptr;
+static lv_obj_t* s_pill_lbl = nullptr;
+static lv_obj_t* s_wifi_dot = nullptr;
 
-// Compact 5x7 ASCII font (characters 32..126)
-static const uint8_t FONT5X7[][5] = {
-    {0x00,0x00,0x00,0x00,0x00}, // ' '
-    {0x00,0x00,0x5F,0x00,0x00}, // '!'
-    {0x00,0x07,0x00,0x07,0x00}, // '"'
-    {0x14,0x7F,0x14,0x7F,0x14}, // '#'
-    {0x24,0x2A,0x7F,0x2A,0x12}, // '$'
-    {0x23,0x13,0x08,0x64,0x62}, // '%'
-    {0x36,0x49,0x55,0x22,0x50}, // '&'
-    {0x00,0x05,0x03,0x00,0x00}, // '''
-    {0x00,0x1C,0x22,0x41,0x00}, // '('
-    {0x00,0x41,0x22,0x1C,0x00}, // ')'
-    {0x14,0x08,0x3E,0x08,0x14}, // '*'
-    {0x08,0x08,0x3E,0x08,0x08}, // '+'
-    {0x00,0x50,0x30,0x00,0x00}, // ','
-    {0x08,0x08,0x08,0x08,0x08}, // '-'
-    {0x00,0x60,0x60,0x00,0x00}, // '.'
-    {0x20,0x10,0x08,0x04,0x02}, // '/'
-    {0x3E,0x51,0x49,0x45,0x3E}, // '0'
-    {0x00,0x42,0x7F,0x40,0x00}, // '1'
-    {0x42,0x61,0x51,0x49,0x46}, // '2'
-    {0x21,0x41,0x45,0x4B,0x31}, // '3'
-    {0x18,0x14,0x12,0x7F,0x10}, // '4'
-    {0x27,0x45,0x45,0x45,0x39}, // '5'
-    {0x3C,0x4A,0x49,0x49,0x30}, // '6'
-    {0x01,0x71,0x09,0x05,0x03}, // '7'
-    {0x36,0x49,0x49,0x49,0x36}, // '8'
-    {0x06,0x49,0x49,0x29,0x1E}, // '9'
-    {0x00,0x36,0x36,0x00,0x00}, // ':'
-    {0x00,0x56,0x36,0x00,0x00}, // ';'
-    {0x08,0x14,0x22,0x41,0x00}, // '<'
-    {0x14,0x14,0x14,0x14,0x14}, // '='
-    {0x00,0x41,0x22,0x14,0x08}, // '>'
-    {0x02,0x01,0x51,0x09,0x06}, // '?'
-    {0x32,0x49,0x79,0x41,0x3E}, // '@'
-    {0x7E,0x11,0x11,0x11,0x7E}, // 'A'
-    {0x7F,0x49,0x49,0x49,0x36}, // 'B'
-    {0x3E,0x41,0x41,0x41,0x22}, // 'C'
-    {0x7F,0x41,0x41,0x22,0x1C}, // 'D'
-    {0x7F,0x49,0x49,0x49,0x41}, // 'E'
-    {0x7F,0x09,0x09,0x09,0x01}, // 'F'
-    {0x3E,0x41,0x49,0x49,0x7A}, // 'G'
-    {0x7F,0x08,0x08,0x08,0x7F}, // 'H'
-    {0x00,0x41,0x7F,0x41,0x00}, // 'I'
-    {0x20,0x40,0x41,0x3F,0x01}, // 'J'
-    {0x7F,0x08,0x14,0x22,0x41}, // 'K'
-    {0x7F,0x40,0x40,0x40,0x40}, // 'L'
-    {0x7F,0x02,0x0C,0x02,0x7F}, // 'M'
-    {0x7F,0x04,0x08,0x10,0x7F}, // 'N'
-    {0x3E,0x41,0x41,0x41,0x3E}, // 'O'
-    {0x7F,0x09,0x09,0x09,0x06}, // 'P'
-    {0x3E,0x41,0x51,0x21,0x5E}, // 'Q'
-    {0x7F,0x09,0x19,0x29,0x46}, // 'R'
-    {0x46,0x49,0x49,0x49,0x31}, // 'S'
-    {0x01,0x01,0x7F,0x01,0x01}, // 'T'
-    {0x3F,0x40,0x40,0x40,0x3F}, // 'U'
-    {0x1F,0x20,0x40,0x20,0x1F}, // 'V'
-    {0x3F,0x40,0x38,0x40,0x3F}, // 'W'
-    {0x63,0x14,0x08,0x14,0x63}, // 'X'
-    {0x07,0x08,0x70,0x08,0x07}, // 'Y'
-    {0x61,0x51,0x49,0x45,0x43}, // 'Z'
-    {0x00,0x7F,0x41,0x41,0x00}, // '['
-    {0x02,0x04,0x08,0x10,0x20}, // '\'
-    {0x00,0x41,0x41,0x7F,0x00}, // ']'
-    {0x04,0x02,0x01,0x02,0x04}, // '^'
-    {0x40,0x40,0x40,0x40,0x40}, // '_'
-    {0x00,0x01,0x02,0x04,0x00}, // '`'
-    {0x20,0x54,0x54,0x54,0x78}, // 'a'
-    {0x7F,0x48,0x44,0x44,0x38}, // 'b'
-    {0x38,0x44,0x44,0x44,0x20}, // 'c'
-    {0x38,0x44,0x44,0x48,0x7F}, // 'd'
-    {0x38,0x54,0x54,0x54,0x18}, // 'e'
-    {0x08,0x7E,0x09,0x01,0x02}, // 'f'
-    {0x0C,0x52,0x52,0x52,0x3E}, // 'g'
-    {0x7F,0x08,0x04,0x04,0x78}, // 'h'
-    {0x00,0x44,0x7D,0x40,0x00}, // 'i'
-    {0x20,0x40,0x44,0x3D,0x00}, // 'j'
-    {0x7F,0x10,0x28,0x44,0x00}, // 'k'
-    {0x00,0x41,0x7F,0x40,0x00}, // 'l'
-    {0x7C,0x04,0x18,0x04,0x78}, // 'm'
-    {0x7C,0x08,0x04,0x04,0x78}, // 'n'
-    {0x38,0x44,0x44,0x44,0x38}, // 'o'
-    {0x7C,0x14,0x14,0x14,0x08}, // 'p'
-    {0x08,0x14,0x14,0x18,0x7C}, // 'q'
-    {0x7C,0x08,0x04,0x04,0x08}, // 'r'
-    {0x48,0x54,0x54,0x54,0x20}, // 's'
-    {0x04,0x3F,0x44,0x40,0x20}, // 't'
-    {0x3C,0x40,0x40,0x20,0x7C}, // 'u'
-    {0x1C,0x20,0x40,0x20,0x1C}, // 'v'
-    {0x3C,0x40,0x30,0x40,0x3C}, // 'w'
-    {0x44,0x28,0x10,0x28,0x44}, // 'x'
-    {0x0C,0x50,0x50,0x50,0x3C}, // 'y'
-    {0x44,0x64,0x54,0x4C,0x44}, // 'z'
-    {0x00,0x08,0x36,0x41,0x00}, // '{'
-    {0x00,0x00,0x7F,0x00,0x00}, // '|'
-    {0x00,0x41,0x36,0x08,0x00}, // '}'
-    {0x10,0x08,0x08,0x10,0x08}, // '~'
+static lv_obj_t* s_title_lbl = nullptr;
+static lv_obj_t* s_artist_lbl = nullptr;
+static lv_obj_t* s_album_lbl = nullptr;
+
+static lv_obj_t* s_eq_bars[EQ_BARS] = {};
+static lv_obj_t* s_sub_wifi_pill = nullptr;
+static lv_obj_t* s_sub_wifi_lbl = nullptr;
+
+// Pairing overlay modal (only visible during active Sendspin pairing)
+static lv_obj_t* s_pair_overlay = nullptr;
+static lv_obj_t* s_pair_sub = nullptr;
+static lv_obj_t* s_pair_pin = nullptr;
+
+// Resized 144x144 RGB565 album art buffer for LVGL image widget
+static uint16_t* s_art_disp_buf = nullptr;
+static lv_image_dsc_t s_art_dsc{};
+
+struct TonalPalette {
+    lv_color_t bg_top;
+    lv_color_t bg_bot;
+    lv_color_t accent;
+    lv_color_t pill_bg;
 };
 
-static inline void put_px(int x, int y, uint16_t c) {
-    if (x >= 0 && x < LCD_W && y >= 0 && y < LCD_H) {
-        s_fb[y * LCD_W + x] = c;
-    }
+static TonalPalette default_palette() {
+    return {
+        lv_color_hex(0x131316),  // Material You dark neutral surface
+        lv_color_hex(0x1F1B24),  // Soft dark tonal tint
+        lv_color_hex(0xA8C7FA),  // Google Material You Blue 80
+        lv_color_hex(0x283244),  // Tonal pill surface
+    };
 }
 
-static void fill_rect(int x, int y, int w, int h, uint16_t c) {
-    int x0 = std::max(0, x);
-    int y0 = std::max(0, y);
-    int x1 = std::min(LCD_W, x + w);
-    int y1 = std::min(LCD_H, y + h);
-    for (int row = y0; row < y1; ++row) {
-        uint16_t* dst = s_fb + row * LCD_W + x0;
-        for (int col = x0; col < x1; ++col) {
-            *dst++ = c;
-        }
-    }
-}
-
-static void draw_rect(int x, int y, int w, int h, uint16_t c) {
-    fill_rect(x, y, w, 1, c);
-    fill_rect(x, y + h - 1, w, 1, c);
-    fill_rect(x, y, 1, h, c);
-    fill_rect(x + w - 1, y, 1, h, c);
-}
-
-static void fill_circle(int cx, int cy, int r, uint16_t c) {
-    for (int dy = -r; dy <= r; ++dy) {
-        int span = static_cast<int>(std::sqrt(static_cast<float>(r * r - dy * dy)));
-        fill_rect(cx - span, cy + dy, span * 2 + 1, 1, c);
-    }
-}
-
-static void draw_circle(int cx, int cy, int r, uint16_t c) {
-    int x = r, y = 0, err = 1 - r;
-    while (x >= y) {
-        put_px(cx + x, cy + y, c); put_px(cx + y, cy + x, c);
-        put_px(cx - y, cy + x, c); put_px(cx - x, cy + y, c);
-        put_px(cx - x, cy - y, c); put_px(cx - y, cy - x, c);
-        put_px(cx + y, cy - x, c); put_px(cx + x, cy - y, c);
-        y++;
-        if (err < 0) err += 2 * y + 1;
-        else { x--; err += 2 * (y - x + 1); }
-    }
-}
-
-static void draw_char(int x, int y, char ch, uint16_t col, int scale) {
-    if (ch < 32 || ch > 126) ch = '?';
-    const uint8_t* glyph = FONT5X7[ch - 32];
-    for (int col_i = 0; col_i < 5; ++col_i) {
-        uint8_t bits = glyph[col_i];
-        for (int row_i = 0; row_i < 7; ++row_i) {
-            if (bits & (1U << row_i)) {
-                fill_rect(x + col_i * scale, y + row_i * scale, scale, scale, col);
+// Extracts a vibrant Material You accent & dark tonal background from the decoded album art
+static TonalPalette extract_material_you_palette(const uint16_t* rgb565, int w, int h) {
+    uint64_t r_sum = 0, g_sum = 0, b_sum = 0, count = 0;
+    for (int y = 0; y < h; y += 4) {
+        for (int x = 0; x < w; x += 4) {
+            uint16_t p = rgb565[y * w + x];
+            uint8_t r = ((p >> 11) & 0x1F) * 255 / 31;
+            uint8_t g = ((p >> 5) & 0x3F) * 255 / 63;
+            uint8_t b = (p & 0x1F) * 255 / 31;
+            int mx = std::max({r, g, b});
+            int mn = std::min({r, g, b});
+            // Favor saturated mid-bright pixels (skip pure black/white backgrounds)
+            if (mx > 45 && mn < 220 && (mx - mn) > 25) {
+                r_sum += r;
+                g_sum += g;
+                b_sum += b;
+                count++;
             }
         }
     }
+    if (count < 16) {
+        return {
+            lv_color_hex(0x141316),
+            lv_color_hex(0x241E19),
+            lv_color_hex(0xF6C86E),
+            lv_color_hex(0x332A1D),
+        };
+    }
+
+    float r = static_cast<float>(r_sum) / static_cast<float>(count);
+    float g = static_cast<float>(g_sum) / static_cast<float>(count);
+    float b = static_cast<float>(b_sum) / static_cast<float>(count);
+
+    // Lift toward pastel Material You Primary-80 tone for dark-mode legibility
+    auto clamp8 = [](float v) -> uint8_t {
+        return static_cast<uint8_t>(std::clamp(v, 0.0f, 255.0f));
+    };
+    float pr = r * 0.55f + 255.0f * 0.45f;
+    float pg = g * 0.55f + 255.0f * 0.45f;
+    float pb = b * 0.55f + 255.0f * 0.45f;
+
+    // Subtle dark tonal surface tints (Google Material You Surface Container)
+    uint8_t br1 = clamp8(16.0f + r * 0.07f);
+    uint8_t bg1 = clamp8(16.0f + g * 0.07f);
+    uint8_t bb1 = clamp8(18.0f + b * 0.07f);
+
+    uint8_t br2 = clamp8(20.0f + r * 0.17f);
+    uint8_t bg2 = clamp8(20.0f + g * 0.17f);
+    uint8_t bb2 = clamp8(22.0f + b * 0.17f);
+
+    uint8_t tr = clamp8(28.0f + r * 0.22f);
+    uint8_t tg = clamp8(28.0f + g * 0.22f);
+    uint8_t tb = clamp8(30.0f + b * 0.22f);
+
+    return {
+        lv_color_make(br1, bg1, bb1),
+        lv_color_make(br2, bg2, bb2),
+        lv_color_make(clamp8(pr), clamp8(pg), clamp8(pb)),
+        lv_color_make(tr, tg, tb),
+    };
 }
 
-static void draw_text(int x, int y, const std::string& text, uint16_t col, int scale, int max_w) {
-    const int adv = 6 * scale;
-    int cx = x;
-    for (size_t i = 0; i < text.size(); ++i) {
-        if (max_w > 0 && (cx + adv > x + max_w)) {
-            if (cx + 3 * scale <= x + max_w) {
-                draw_char(cx, y, '.', col, scale);
-            }
-            break;
-        }
-        draw_char(cx, y, text[i], col, scale);
-        cx += adv;
+static void apply_palette(const TonalPalette& pal) {
+    lv_obj_set_style_bg_color(s_scr, pal.bg_top, 0);
+    lv_obj_set_style_bg_grad_color(s_scr, pal.bg_bot, 0);
+    lv_obj_set_style_text_color(s_artist_lbl, pal.accent, 0);
+    lv_obj_set_style_bg_color(s_vinyl_label, pal.accent, 0);
+    for (int i = 0; i < EQ_BARS; ++i) {
+        lv_obj_set_style_bg_color(s_eq_bars[i], pal.accent, 0);
     }
 }
 
-// Wraps text across up to max_lines lines within max_w pixels
-static int draw_wrapped(int x, int y, const std::string& text, uint16_t col, int scale, int max_w, int max_lines) {
-    const int adv = 6 * scale;
-    const int line_h = 8 * scale + 3;
-    const int max_chars = std::max(1, max_w / adv);
-
-    size_t pos = 0;
-    int line = 0;
-    while (pos < text.size() && line < max_lines) {
-        while (pos < text.size() && text[pos] == ' ') pos++;
-        if (pos >= text.size()) break;
-
-        size_t take = std::min(static_cast<size_t>(max_chars), text.size() - pos);
-        if (pos + take < text.size() && line < max_lines - 1) {
-            size_t sp = text.rfind(' ', pos + take);
-            if (sp != std::string::npos && sp > pos) {
-                take = sp - pos;
-            }
-        }
-        std::string slice = text.substr(pos, take);
-        if (line == max_lines - 1 && pos + take < text.size() && slice.size() >= 2) {
-            slice[slice.size() - 1] = '.';
-            slice[slice.size() - 2] = '.';
-        }
-        draw_text(x, y + line * line_h, slice, col, scale, max_w);
-        pos += take;
-        line++;
-    }
-    return line * line_h;
+static void lvgl_tick_cb(void*) {
+    lv_tick_inc(2);
 }
 
-static void draw_vinyl_icon(int x, int y, int size, bool spinning, float angle) {
-    const int cx = x + size / 2;
-    const int cy = y + size / 2;
-    const int r = size / 2 - 4;
-    fill_circle(cx, cy, r, COL_VINYL);
-    draw_circle(cx, cy, r, COL_BORDER);
-    draw_circle(cx, cy, r - 12, COL_GROOVE);
-    draw_circle(cx, cy, r - 24, COL_GROOVE);
-    draw_circle(cx, cy, r - 36, COL_GROOVE);
-
-    // Subtle sheen dot rotating when spinning
-    if (spinning) {
-        int sx = cx + static_cast<int>(std::cos(angle) * (r - 18));
-        int sy = cy + static_cast<int>(std::sin(angle) * (r - 18));
-        fill_circle(sx, sy, 3, COL_GOLD);
+static void lv_disp_flush_cb(lv_display_t* disp, const lv_area_t* area, uint8_t* px_map) {
+    if (s_panel) {
+        uint32_t w = static_cast<uint32_t>(area->x2 - area->x1 + 1);
+        uint32_t h = static_cast<uint32_t>(area->y2 - area->y1 + 1);
+        // SPI ST7789 expects big-endian RGB565; swap in-place on the internal DMA tile buffer
+        lv_draw_sw_rgb565_swap(px_map, w * h);
+        esp_lcd_panel_draw_bitmap(s_panel, area->x1, area->y1, area->x2 + 1, area->y2 + 1, px_map);
     }
-
-    // Center label & spindle hole
-    fill_circle(cx, cy, 24, spinning ? COL_GOLD : rgb565(90, 74, 42));
-    fill_circle(cx, cy, 5, COL_BG);
+    lv_display_flush_ready(disp);
 }
 
-static void render_frame(float spin_angle) {
-    fill_rect(0, 0, LCD_W, LCD_H, COL_BG);
+static void build_material_you_ui() {
+    TonalPalette pal = default_palette();
 
-    auto& st = app_state();
-    bool ap_mode = st.ap_mode.load(std::memory_order_relaxed);
-    bool wifi_ok = st.wifi_connected.load(std::memory_order_relaxed);
-    bool usb_ok = st.usb_connected.load(std::memory_order_relaxed);
-    bool sig = st.signal_present.load(std::memory_order_relaxed);
-    bool ss_conn = st.sendspin_connected.load(std::memory_order_relaxed);
-    bool ss_stream = st.sendspin_streaming.load(std::memory_order_relaxed);
-    bool recognizing = st.recognizing.load(std::memory_order_relaxed);
-    float rms_db = st.rms_dbfs.load(std::memory_order_relaxed);
+    s_scr = lv_screen_active();
+    lv_obj_set_style_bg_opa(s_scr, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(s_scr, pal.bg_top, 0);
+    lv_obj_set_style_bg_grad_color(s_scr, pal.bg_bot, 0);
+    lv_obj_set_style_bg_grad_dir(s_scr, LV_GRAD_DIR_HOR, 0);
+    lv_obj_clear_flag(s_scr, LV_OBJ_FLAG_SCROLLABLE);
 
-    std::string ip, ap_ssid, pin;
-    bool pair_prompt = false;
-    TrackInfo track;
-    bool has_art = false;
+    // -------------------------------------------------------------------------
+    // Left: Rounded Album Art Card (144x144 at x=10, y=13 — generous 13px margin)
+    // -------------------------------------------------------------------------
+    s_art_card = lv_obj_create(s_scr);
+    lv_obj_set_size(s_art_card, ART_CARD_SZ, ART_CARD_SZ);
+    lv_obj_set_pos(s_art_card, 10, 13);
+    lv_obj_set_style_radius(s_art_card, 18, 0);
+    lv_obj_set_style_pad_all(s_art_card, 0, 0);
+    lv_obj_set_style_bg_color(s_art_card, lv_color_hex(0x1C1B20), 0);
+    lv_obj_set_style_border_width(s_art_card, 1, 0);
+    lv_obj_set_style_border_color(s_art_card, lv_color_hex(0x36343D), 0);
+    lv_obj_set_style_clip_corner(s_art_card, true, 0);
+    lv_obj_clear_flag(s_art_card, LV_OBJ_FLAG_SCROLLABLE);
 
-    xSemaphoreTake(st.lock, portMAX_DELAY);
-    ip = st.ip_addr;
-    ap_ssid = st.ap_ssid;
-    pin = st.pairing_code;
-    pair_prompt = st.pairing_window_prompt;
-    track = st.track;
-    has_art = track.has_art && st.art_rgb565 != nullptr;
+    // Idle Matte Vinyl Disc inside card (hidden automatically once album art arrives)
+    s_vinyl_wrap = lv_obj_create(s_art_card);
+    lv_obj_set_size(s_vinyl_wrap, 118, 118);
+    lv_obj_center(s_vinyl_wrap);
+    lv_obj_set_style_radius(s_vinyl_wrap, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_vinyl_wrap, lv_color_hex(0x111114), 0);
+    lv_obj_set_style_border_width(s_vinyl_wrap, 2, 0);
+    lv_obj_set_style_border_color(s_vinyl_wrap, lv_color_hex(0x2C2B33), 0);
+    lv_obj_set_style_pad_all(s_vinyl_wrap, 0, 0);
+    lv_obj_clear_flag(s_vinyl_wrap, LV_OBJ_FLAG_SCROLLABLE);
 
-    // 1. AP Setup Captive Portal Screen
-    if (ap_mode) {
-        xSemaphoreGive(st.lock);
-        draw_rect(6, 6, LCD_W - 12, LCD_H - 12, COL_GOLD);
-        draw_text(20, 20, "WIFI SETUP MODE", COL_GOLD, 2, LCD_W - 40);
-        draw_text(20, 56, "1. Connect phone/PC to Wi-Fi:", COL_MUTED, 1, LCD_W - 40);
-        draw_text(20, 72, ap_ssid.empty() ? "Turntable-Setup" : ap_ssid, COL_INK, 2, LCD_W - 40);
-        draw_text(20, 106, "2. Open browser if portal doesn't pop up:", COL_MUTED, 1, LCD_W - 40);
-        draw_text(20, 122, "http://192.168.4.1", COL_GREEN, 2, LCD_W - 40);
-        return;
+    // Subtle groove ring
+    lv_obj_t* groove = lv_obj_create(s_vinyl_wrap);
+    lv_obj_set_size(groove, 84, 84);
+    lv_obj_center(groove);
+    lv_obj_set_style_radius(groove, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_opa(groove, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(groove, 1, 0);
+    lv_obj_set_style_border_color(groove, lv_color_hex(0x28272F), 0);
+
+    // Material You colored center label
+    s_vinyl_label = lv_obj_create(s_vinyl_wrap);
+    lv_obj_set_size(s_vinyl_label, 42, 42);
+    lv_obj_center(s_vinyl_label);
+    lv_obj_set_style_radius(s_vinyl_label, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_vinyl_label, pal.accent, 0);
+    lv_obj_set_style_border_width(s_vinyl_label, 0, 0);
+
+    // Spindle hole
+    lv_obj_t* spindle = lv_obj_create(s_vinyl_label);
+    lv_obj_set_size(spindle, 10, 10);
+    lv_obj_center(spindle);
+    lv_obj_set_style_radius(spindle, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(spindle, lv_color_hex(0x131316), 0);
+    lv_obj_set_style_border_width(spindle, 0, 0);
+
+    // Orbiting highlight dot on vinyl when spinning
+    s_vinyl_dot = lv_obj_create(s_vinyl_wrap);
+    lv_obj_set_size(s_vinyl_dot, 7, 7);
+    lv_obj_set_style_radius(s_vinyl_dot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_vinyl_dot, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_bg_opa(s_vinyl_dot, LV_OPA_70, 0);
+    lv_obj_set_style_border_width(s_vinyl_dot, 0, 0);
+    lv_obj_add_flag(s_vinyl_dot, LV_OBJ_FLAG_HIDDEN);
+
+    // Album art image widget (hidden until art arrives)
+    s_art_img = lv_image_create(s_art_card);
+    lv_obj_center(s_art_img);
+    lv_obj_add_flag(s_art_img, LV_OBJ_FLAG_HIDDEN);
+
+    // -------------------------------------------------------------------------
+    // Right Column (x = 166..310, width = 144px — safe 10px right margin)
+    // -------------------------------------------------------------------------
+    const int RX = 166;
+    const int RW = 144;
+
+    // Top Material You status pill
+    s_pill = lv_obj_create(s_scr);
+    lv_obj_set_pos(s_pill, RX, 14);
+    lv_obj_set_height(s_pill, 22);
+    lv_obj_set_width(s_pill, LV_SIZE_CONTENT);
+    lv_obj_set_style_radius(s_pill, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_pill, pal.pill_bg, 0);
+    lv_obj_set_style_border_width(s_pill, 0, 0);
+    lv_obj_set_style_pad_hor(s_pill, 9, 0);
+    lv_obj_set_style_pad_ver(s_pill, 0, 0);
+    lv_obj_set_flex_flow(s_pill, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(s_pill, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(s_pill, 6, 0);
+    lv_obj_clear_flag(s_pill, LV_OBJ_FLAG_SCROLLABLE);
+
+    s_pill_dot = lv_obj_create(s_pill);
+    lv_obj_set_size(s_pill_dot, 7, 7);
+    lv_obj_set_style_radius(s_pill_dot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_pill_dot, lv_color_hex(0x8AB4F8), 0);
+    lv_obj_set_style_border_width(s_pill_dot, 0, 0);
+
+    s_pill_lbl = lv_label_create(s_pill);
+    lv_label_set_text(s_pill_lbl, "VINYL");
+    lv_obj_set_style_text_font(s_pill_lbl, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_text_color(s_pill_lbl, lv_color_hex(0xE8EAED), 0);
+
+    // Subtle secondary Wi-Fi indicator dot (top-right corner, 7px)
+    s_wifi_dot = lv_obj_create(s_scr);
+    lv_obj_set_size(s_wifi_dot, 7, 7);
+    lv_obj_set_pos(s_wifi_dot, LCD_W - 18, 21);
+    lv_obj_set_style_radius(s_wifi_dot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_wifi_dot, lv_color_hex(0xF6C86E), 0);
+    lv_obj_set_style_border_width(s_wifi_dot, 0, 0);
+
+    // Song Title (Hero Montserrat 20 with smooth marquee scroll)
+    s_title_lbl = lv_label_create(s_scr);
+    lv_obj_set_pos(s_title_lbl, RX, 46);
+    lv_obj_set_width(s_title_lbl, RW);
+    lv_label_set_long_mode(s_title_lbl, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    lv_label_set_text(s_title_lbl, "Drop the Needle");
+    lv_obj_set_style_text_font(s_title_lbl, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(s_title_lbl, lv_color_hex(0xF8F9FA), 0);
+
+    // Artist Name (Montserrat 14 in Material You accent)
+    s_artist_lbl = lv_label_create(s_scr);
+    lv_obj_set_pos(s_artist_lbl, RX, 74);
+    lv_obj_set_width(s_artist_lbl, RW);
+    lv_label_set_long_mode(s_artist_lbl, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    lv_label_set_text(s_artist_lbl, "Turntable Ready");
+    lv_obj_set_style_text_font(s_artist_lbl, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(s_artist_lbl, pal.accent, 0);
+
+    // Album Name (Montserrat 12 muted)
+    s_album_lbl = lv_label_create(s_scr);
+    lv_obj_set_pos(s_album_lbl, RX, 96);
+    lv_obj_set_width(s_album_lbl, RW);
+    lv_label_set_long_mode(s_album_lbl, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    lv_label_set_text(s_album_lbl, "");
+    lv_obj_set_style_text_font(s_album_lbl, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_text_color(s_album_lbl, lv_color_hex(0x9AA0A6), 0);
+
+    // Live Google-style 10-bar rounded audio visualizer (bottom right, y=122..154)
+    for (int i = 0; i < EQ_BARS; ++i) {
+        lv_obj_t* bar = lv_obj_create(s_scr);
+        lv_obj_set_size(bar, 9, 4);
+        lv_obj_set_pos(bar, RX + i * 14, 150);
+        lv_obj_set_style_radius(bar, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(bar, pal.accent, 0);
+        lv_obj_set_style_bg_opa(bar, LV_OPA_80, 0);
+        lv_obj_set_style_border_width(bar, 0, 0);
+        s_eq_bars[i] = bar;
     }
 
-    // 2. Sendspin Pairing PIN / Gesture Overlay
-    if (!pin.empty() || pair_prompt) {
-        xSemaphoreGive(st.lock);
-        draw_rect(8, 8, LCD_W - 16, LCD_H - 16, COL_GOLD);
-        draw_text(24, 22, "SENDSPIN PAIRING", COL_GOLD, 2, LCD_W - 48);
-        if (!pin.empty()) {
-            draw_text(24, 58, "Enter PIN in Music Assistant:", COL_MUTED, 1, LCD_W - 48);
-            draw_text(52, 82, pin, COL_INK, 4, LCD_W - 60);
-        } else {
-            draw_text(24, 66, "Music Assistant wants to pair.", COL_INK, 1, LCD_W - 48);
-            draw_text(24, 92, "Press BOOT button or click", COL_GOLD, 1, LCD_W - 48);
-            draw_text(24, 108, "Approve in the Web UI.", COL_GOLD, 1, LCD_W - 48);
-        }
-        draw_text(24, 144, "http://" + ip, COL_MUTED, 1, LCD_W - 48);
-        return;
-    }
+    // Secondary unobtrusive Wi-Fi setup chip (ONLY shown when AP setup mode is active!)
+    s_sub_wifi_pill = lv_obj_create(s_scr);
+    lv_obj_set_pos(s_sub_wifi_pill, RX, 134);
+    lv_obj_set_size(s_sub_wifi_pill, RW, 22);
+    lv_obj_set_style_radius(s_sub_wifi_pill, 11, 0);
+    lv_obj_set_style_bg_color(s_sub_wifi_pill, lv_color_hex(0x2B271F), 0);
+    lv_obj_set_style_border_width(s_sub_wifi_pill, 1, 0);
+    lv_obj_set_style_border_color(s_sub_wifi_pill, lv_color_hex(0x614D2A), 0);
+    lv_obj_set_style_pad_all(s_sub_wifi_pill, 0, 0);
+    lv_obj_clear_flag(s_sub_wifi_pill, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_sub_wifi_pill, LV_OBJ_FLAG_HIDDEN);
 
-    // 3. Main Now-Playing Screen (Left 160x160 Art/Vinyl | Right 150x160 Info + VU)
-    if (has_art) {
-        for (int row = 0; row < ART_HEIGHT; ++row) {
-            memcpy(s_fb + (5 + row) * LCD_W + 5,
-                   st.art_rgb565 + row * ART_WIDTH,
-                   ART_WIDTH * sizeof(uint16_t));
-        }
-        draw_rect(4, 4, ART_WIDTH + 2, ART_HEIGHT + 2, COL_BORDER);
-    }
-    xSemaphoreGive(st.lock);
+    s_sub_wifi_lbl = lv_label_create(s_sub_wifi_pill);
+    lv_obj_center(s_sub_wifi_lbl);
+    lv_label_set_text(s_sub_wifi_lbl, "WiFi: Turntable-Setup");
+    lv_obj_set_style_text_font(s_sub_wifi_lbl, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_text_color(s_sub_wifi_lbl, lv_color_hex(0xF6C86E), 0);
 
-    if (!has_art) {
-        fill_rect(5, 5, ART_WIDTH, ART_HEIGHT, COL_CARD);
-        draw_rect(4, 4, ART_WIDTH + 2, ART_HEIGHT + 2, COL_BORDER);
-        draw_vinyl_icon(5, 5, ART_WIDTH, sig || ss_stream, spin_angle);
-    }
+    // -------------------------------------------------------------------------
+    // Sendspin Pairing Modal Overlay (only shown while actively pairing with MA)
+    // -------------------------------------------------------------------------
+    s_pair_overlay = lv_obj_create(s_scr);
+    lv_obj_set_size(s_pair_overlay, LCD_W - 24, LCD_H - 24);
+    lv_obj_center(s_pair_overlay);
+    lv_obj_set_style_radius(s_pair_overlay, 20, 0);
+    lv_obj_set_style_bg_color(s_pair_overlay, lv_color_hex(0x1B1F27), 0);
+    lv_obj_set_style_bg_opa(s_pair_overlay, LV_OPA_90, 0);
+    lv_obj_set_style_border_width(s_pair_overlay, 2, 0);
+    lv_obj_set_style_border_color(s_pair_overlay, lv_color_hex(0xA8C7FA), 0);
+    lv_obj_clear_flag(s_pair_overlay, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_pair_overlay, LV_OBJ_FLAG_HIDDEN);
 
-    const int rx = 172;
-    const int rw = LCD_W - rx - 6; // 142 px
+    lv_obj_t* pair_hdr = lv_label_create(s_pair_overlay);
+    lv_label_set_text(pair_hdr, "PAIR WITH MUSIC ASSISTANT");
+    lv_obj_set_style_text_font(pair_hdr, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_text_color(pair_hdr, lv_color_hex(0xA8C7FA), 0);
+    lv_obj_align(pair_hdr, LV_ALIGN_TOP_MID, 0, 8);
 
-    // Top status pill
-    uint16_t badge_col = COL_MUTED;
-    std::string badge_txt = "IDLE";
-    if (!usb_ok) {
-        badge_col = COL_RED;
-        badge_txt = "NO USB PREAMP";
-    } else if (ss_stream) {
-        badge_col = COL_GREEN;
-        badge_txt = "ON AIR";
-    } else if (sig) {
-        badge_col = COL_GOLD;
-        badge_txt = "SPINNING";
-    } else if (ss_conn) {
-        badge_col = COL_BLUE;
-        badge_txt = "READY";
-    }
-    fill_circle(rx + 5, 13, 4, badge_col);
-    draw_text(rx + 14, 9, badge_txt, badge_col, 1, rw - 14);
+    s_pair_pin = lv_label_create(s_pair_overlay);
+    lv_label_set_text(s_pair_pin, "------");
+    lv_obj_set_style_text_font(s_pair_pin, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_color(s_pair_pin, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_align(s_pair_pin, LV_ALIGN_CENTER, 0, 0);
 
-    // Track title / artist / album
-    if (!track.title.empty()) {
-        int used = draw_wrapped(rx, 28, track.title, COL_INK, 2, rw, 2);
-        int ay = 28 + used + 6;
-        if (!track.artist.empty()) {
-            ay += draw_wrapped(rx, ay, track.artist, COL_GOLD, 1, rw, 2) + 4;
-        }
-        if (!track.album.empty() && ay < 118) {
-            draw_wrapped(rx, ay, track.album, COL_MUTED, 1, rw, 2);
-        }
-    } else {
-        draw_text(rx, 36, sig ? (recognizing ? "Identifying..." : "Vinyl Playing") : "Drop Needle",
-                  COL_INK, 1, rw);
-        draw_text(rx, 54, ss_conn ? "Sendspin Connected" : (wifi_ok ? "Waiting for MA" : "Connecting Wi-Fi"),
-                  COL_MUTED, 1, rw);
-        if (!usb_ok) {
-            draw_text(rx, 74, "Plug in ART preamp", COL_RED, 1, rw);
-        }
-    }
-
-    // Live VU meter bar (y = 132..144)
-    const int vu_y = 134;
-    const int vu_h = 10;
-    fill_rect(rx, vu_y, rw, vu_h, COL_CARD);
-    draw_rect(rx, vu_y, rw, vu_h, COL_BORDER);
-    float norm = std::clamp((rms_db + 65.0f) / 65.0f, 0.0f, 1.0f);
-    int bar_w = static_cast<int>(norm * (rw - 2));
-    if (bar_w > 0) {
-        int green_w = std::min(bar_w, (rw * 70) / 100);
-        int gold_w = std::min(bar_w, (rw * 90) / 100) - green_w;
-        int red_w = bar_w - green_w - std::max(0, gold_w);
-        fill_rect(rx + 1, vu_y + 1, green_w, vu_h - 2, COL_GREEN);
-        if (gold_w > 0) fill_rect(rx + 1 + green_w, vu_y + 1, gold_w, vu_h - 2, COL_GOLD);
-        if (red_w > 0)  fill_rect(rx + 1 + green_w + gold_w, vu_y + 1, red_w, vu_h - 2, COL_RED);
-    }
-
-    // Footer: IP address
-    std::string footer = wifi_ok ? ip : "No Wi-Fi";
-    draw_text(rx, 152, footer, COL_MUTED, 1, rw);
+    s_pair_sub = lv_label_create(s_pair_overlay);
+    lv_label_set_text(s_pair_sub, "Enter PIN in Sendspin Source");
+    lv_obj_set_style_text_font(s_pair_sub, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_text_color(s_pair_sub, lv_color_hex(0x9AA0A6), 0);
+    lv_obj_align(s_pair_sub, LV_ALIGN_BOTTOM_MID, 0, -6);
 }
 
-static void display_task(void*) {
-    float angle = 0.0f;
+static void resize_art_to_card(const uint16_t* src_160, uint16_t* dst_144) {
+    for (int y = 0; y < ART_CARD_SZ; ++y) {
+        int sy = (y * ART_HEIGHT) / ART_CARD_SZ;
+        for (int x = 0; x < ART_CARD_SZ; ++x) {
+            int sx = (x * ART_WIDTH) / ART_CARD_SZ;
+            dst_144[y * ART_CARD_SZ + x] = src_160[sy * ART_WIDTH + sx];
+        }
+    }
+}
+
+static void lvgl_ui_task(void*) {
+    uint32_t last_art_ver = 0;
+    std::string last_title, last_artist, last_album, last_pill_txt, last_pin;
+    bool last_pair_vis = false;
+    float spin = 0.0f;
+    float smooth_level = 0.0f;
+    int ui_tick = 0;
+
     while (true) {
-        if (s_panel && s_fb && s_dma_strip) {
-            angle += 0.25f;
-            if (angle > 6.28318f) angle -= 6.28318f;
-            render_frame(angle);
-            for (int y = 0; y < LCD_H; y += DMA_STRIP_ROWS) {
-                int rows = std::min(DMA_STRIP_ROWS, LCD_H - y);
-                memcpy(s_dma_strip, s_fb + y * LCD_W, static_cast<size_t>(rows * LCD_W) * sizeof(uint16_t));
-                esp_lcd_panel_draw_bitmap(s_panel, 0, y, LCD_W, y + rows, s_dma_strip);
+        xSemaphoreTake(s_lv_mutex, portMAX_DELAY);
+
+        auto& st = app_state();
+        const bool ap_mode = st.ap_mode.load(std::memory_order_relaxed);
+        const bool wifi_ok = st.wifi_connected.load(std::memory_order_relaxed);
+        const bool usb_ok = st.usb_connected.load(std::memory_order_relaxed);
+        const bool sig = st.signal_present.load(std::memory_order_relaxed);
+        const bool ss_conn = st.sendspin_connected.load(std::memory_order_relaxed);
+        const bool ss_stream = st.sendspin_streaming.load(std::memory_order_relaxed);
+        const bool recognizing = st.recognizing.load(std::memory_order_relaxed);
+        const float rms_db = st.rms_dbfs.load(std::memory_order_relaxed);
+
+        // Update metadata / art / pairing every ~120ms (3 frames) to stay ultra lightweight
+        if (++ui_tick >= 3) {
+            ui_tick = 0;
+            std::string pin, title, artist, album;
+            bool pair_prompt = false, has_art = false;
+            uint32_t art_ver = 0;
+
+            xSemaphoreTake(st.lock, portMAX_DELAY);
+            pin = st.pairing_code;
+            pair_prompt = st.pairing_window_prompt;
+            title = st.track.title;
+            artist = st.track.artist;
+            album = st.track.album;
+            has_art = st.track.has_art && st.art_rgb565 != nullptr;
+            art_ver = st.track.art_version;
+
+            if (art_ver != last_art_ver) {
+                last_art_ver = art_ver;
+                if (has_art && s_art_disp_buf) {
+                    resize_art_to_card(st.art_rgb565, s_art_disp_buf);
+                    TonalPalette pal = extract_material_you_palette(s_art_disp_buf, ART_CARD_SZ, ART_CARD_SZ);
+                    xSemaphoreGive(st.lock);
+                    apply_palette(pal);
+                    s_art_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+                    s_art_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+                    s_art_dsc.header.w = ART_CARD_SZ;
+                    s_art_dsc.header.h = ART_CARD_SZ;
+                    s_art_dsc.header.stride = ART_CARD_SZ * 2;
+                    s_art_dsc.data_size = ART_CARD_SZ * ART_CARD_SZ * 2;
+                    s_art_dsc.data = reinterpret_cast<const uint8_t*>(s_art_disp_buf);
+                    lv_image_set_src(s_art_img, &s_art_dsc);
+                    lv_obj_clear_flag(s_art_img, LV_OBJ_FLAG_HIDDEN);
+                    lv_obj_add_flag(s_vinyl_wrap, LV_OBJ_FLAG_HIDDEN);
+                    goto after_lock;
+                } else {
+                    xSemaphoreGive(st.lock);
+                    apply_palette(default_palette());
+                    lv_obj_add_flag(s_art_img, LV_OBJ_FLAG_HIDDEN);
+                    lv_obj_clear_flag(s_vinyl_wrap, LV_OBJ_FLAG_HIDDEN);
+                    goto after_lock;
+                }
+            }
+            xSemaphoreGive(st.lock);
+
+        after_lock:
+            // Status pill
+            const char* p_txt = "READY";
+            lv_color_t dot_col = lv_color_hex(0x8AB4F8);   // Google Blue
+            lv_color_t pill_bg = lv_color_hex(0x232D3F);
+            if (ss_stream) {
+                p_txt = "ON AIR";
+                dot_col = lv_color_hex(0x81C995);          // Google Green
+                pill_bg = lv_color_hex(0x1D3326);
+            } else if (sig) {
+                p_txt = recognizing ? "IDENTIFYING" : "SPINNING";
+                dot_col = lv_color_hex(0xFDD663);          // Google Yellow/Gold
+                pill_bg = lv_color_hex(0x352D19);
+            } else if (!usb_ok) {
+                p_txt = "NO PREAMP";
+                dot_col = lv_color_hex(0xF28B82);          // Google Coral Red
+                pill_bg = lv_color_hex(0x3B2323);
+            } else if (ss_conn) {
+                p_txt = "SENDSPIN";
+                dot_col = lv_color_hex(0x8AB4F8);
+                pill_bg = lv_color_hex(0x232D3F);
+            }
+            if (last_pill_txt != p_txt) {
+                last_pill_txt = p_txt;
+                lv_label_set_text(s_pill_lbl, p_txt);
+            }
+            lv_obj_set_style_bg_color(s_pill_dot, dot_col, 0);
+            lv_obj_set_style_bg_color(s_pill, pill_bg, 0);
+
+            // Subtle secondary Wi-Fi dot
+            lv_obj_set_style_bg_color(
+                s_wifi_dot,
+                wifi_ok ? lv_color_hex(0x81C995) : (ap_mode ? lv_color_hex(0xFDD663) : lv_color_hex(0x5F6368)),
+                0);
+
+            // Track text (never clips — smooth circular marquee!)
+            std::string show_title = !title.empty() ? title : (sig ? "Vinyl Playing" : "Drop the Needle");
+            std::string show_artist = !artist.empty()
+                                          ? artist
+                                          : (sig ? (recognizing ? "Listening via Shazam..." : "Live Analog Input")
+                                                 : (usb_ok ? "ART USB Phono Ready" : "Connect USB Preamp"));
+            std::string show_album = !album.empty() ? album : "";
+
+            if (show_title != last_title) {
+                last_title = show_title;
+                lv_label_set_text(s_title_lbl, show_title.c_str());
+            }
+            if (show_artist != last_artist) {
+                last_artist = show_artist;
+                lv_label_set_text(s_artist_lbl, show_artist.c_str());
+            }
+            if (show_album != last_album) {
+                last_album = show_album;
+                lv_label_set_text(s_album_lbl, show_album.c_str());
+            }
+
+            // Secondary Wi-Fi setup chip ONLY when in AP mode & not actively playing audio
+            bool show_ap_chip = ap_mode && !sig;
+            if (show_ap_chip) {
+                lv_obj_clear_flag(s_sub_wifi_pill, LV_OBJ_FLAG_HIDDEN);
+                for (int i = 0; i < EQ_BARS; ++i) lv_obj_add_flag(s_eq_bars[i], LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_add_flag(s_sub_wifi_pill, LV_OBJ_FLAG_HIDDEN);
+                for (int i = 0; i < EQ_BARS; ++i) lv_obj_clear_flag(s_eq_bars[i], LV_OBJ_FLAG_HIDDEN);
+            }
+
+            // Sendspin Pairing Modal
+            bool show_pair = (!pin.empty() || pair_prompt);
+            if (show_pair != last_pair_vis || pin != last_pin) {
+                last_pair_vis = show_pair;
+                last_pin = pin;
+                if (show_pair) {
+                    lv_label_set_text(s_pair_pin, !pin.empty() ? pin.c_str() : "APPROVE");
+                    lv_label_set_text(s_pair_sub, !pin.empty() ? "Enter PIN in Music Assistant"
+                                                               : "Approve in turntable.local or press BOOT");
+                    lv_obj_clear_flag(s_pair_overlay, LV_OBJ_FLAG_HIDDEN);
+                } else {
+                    lv_obj_add_flag(s_pair_overlay, LV_OBJ_FLAG_HIDDEN);
+                }
             }
         }
-        vTaskDelay(pdMS_TO_TICKS(100)); // Smooth 10 FPS VU + spinning vinyl
+
+        // Smooth 25 FPS animations: live audio equalizer bars + spinning vinyl gleam
+        float norm = std::clamp((rms_db + 62.0f) / 56.0f, 0.0f, 1.0f);
+        smooth_level = smooth_level * 0.65f + norm * 0.35f;
+        spin += (sig || ss_stream) ? 0.16f : 0.0f;
+        if (spin > 6.28318f) spin -= 6.28318f;
+
+        if (!lv_obj_has_flag(s_vinyl_wrap, LV_OBJ_FLAG_HIDDEN)) {
+            if (sig || ss_stream) {
+                int dx = static_cast<int>(std::cos(spin) * 38.0f);
+                int dy = static_cast<int>(std::sin(spin) * 38.0f);
+                lv_obj_align(s_vinyl_dot, LV_ALIGN_CENTER, dx, dy);
+                lv_obj_clear_flag(s_vinyl_dot, LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_add_flag(s_vinyl_dot, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+
+        if (!lv_obj_has_flag(s_eq_bars[0], LV_OBJ_FLAG_HIDDEN)) {
+            static const float kProfile[EQ_BARS] = {0.55f, 0.78f, 0.95f, 1.0f, 0.88f, 0.96f, 0.84f, 0.92f, 0.70f, 0.50f};
+            for (int i = 0; i < EQ_BARS; ++i) {
+                float wave = 0.65f + 0.35f * std::sin(spin * 2.8f + static_cast<float>(i) * 0.95f);
+                int h = 4 + static_cast<int>(smooth_level * kProfile[i] * wave * 28.0f);
+                h = std::clamp(h, 4, 32);
+                lv_obj_set_height(s_eq_bars[i], h);
+                lv_obj_set_y(s_eq_bars[i], 154 - h);
+            }
+        }
+
+        lv_timer_handler();
+        xSemaphoreGive(s_lv_mutex);
+        vTaskDelay(pdMS_TO_TICKS(33));
     }
 }
 
@@ -445,18 +578,22 @@ void display_st7789_set_brightness(uint8_t percent) {
     ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
 }
 
-void display_st7789_apply_settings(uint8_t brightness, bool flip, bool invert) {
+void display_st7789_apply_settings(uint8_t brightness, bool flip, bool invert, int16_t gap_x, int16_t gap_y) {
     display_st7789_set_brightness(brightness);
     if (s_panel) {
+        if (s_lv_mutex) xSemaphoreTake(s_lv_mutex, portMAX_DELAY);
         esp_lcd_panel_invert_color(s_panel, invert);
         esp_lcd_panel_swap_xy(s_panel, true);
         esp_lcd_panel_mirror(s_panel, !flip, flip);
-        esp_lcd_panel_set_gap(s_panel, LCD_GAP_X, LCD_GAP_Y);
+        esp_lcd_panel_set_gap(s_panel, gap_x, gap_y);
+        if (s_scr) lv_obj_invalidate(s_scr);
+        if (s_lv_mutex) xSemaphoreGive(s_lv_mutex);
     }
 }
 
 void display_st7789_init() {
     auto cfg = app_config_get();
+    s_lv_mutex = xSemaphoreCreateMutex();
 
     // PWM Backlight on GPIO 9
     ledc_timer_config_t bl_timer{};
@@ -475,14 +612,14 @@ void display_st7789_init() {
     bl_ch.duty = 0;
     ESP_ERROR_CHECK(ledc_channel_config(&bl_ch));
 
-    // SPI2 bus
+    // SPI2 bus (20 MHz + internal DMA partial buffer for rock-solid transfers)
     spi_bus_config_t bus_cfg{};
     bus_cfg.sclk_io_num = PIN_SCLK;
     bus_cfg.mosi_io_num = PIN_MOSI;
     bus_cfg.miso_io_num = -1;
     bus_cfg.quadwp_io_num = -1;
     bus_cfg.quadhd_io_num = -1;
-    bus_cfg.max_transfer_sz = LCD_W * DMA_STRIP_ROWS * 2 + 64;
+    bus_cfg.max_transfer_sz = LCD_W * LV_BUF_LINES * 2 + 64;
     ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &bus_cfg, SPI_DMA_CH_AUTO));
 
     esp_lcd_panel_io_handle_t io_handle = nullptr;
@@ -505,17 +642,32 @@ void display_st7789_init() {
 
     ESP_ERROR_CHECK(esp_lcd_panel_reset(s_panel));
     ESP_ERROR_CHECK(esp_lcd_panel_init(s_panel));
-    display_st7789_apply_settings(cfg.brightness, cfg.flip_display, cfg.invert_colors);
+    display_st7789_apply_settings(cfg.brightness, cfg.flip_display, cfg.invert_colors, cfg.gap_x, cfg.gap_y);
     ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(s_panel, true));
 
-    s_fb = static_cast<uint16_t*>(
-        heap_caps_calloc(LCD_W * LCD_H, sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!s_fb) {
-        s_fb = static_cast<uint16_t*>(calloc(LCD_W * LCD_H, sizeof(uint16_t)));
-    }
-    s_dma_strip = static_cast<uint16_t*>(
-        heap_caps_malloc(LCD_W * DMA_STRIP_ROWS * sizeof(uint16_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    // Allocate 144x144 art buffer in PSRAM
+    s_art_disp_buf = static_cast<uint16_t*>(
+        heap_caps_calloc(ART_CARD_SZ * ART_CARD_SZ, sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
 
-    ESP_LOGI(TAG, "1.9\" ST7789 initialized (320x170 landscape, SPI2 20MHz DMA)");
-    xTaskCreatePinnedToCore(display_task, "st7789_ui", 4096, nullptr, 2, nullptr, 1);
+    // Initialize LVGL 9 with an internal DMA draw buffer
+    lv_init();
+    s_disp = lv_display_create(LCD_W, LCD_H);
+    lv_display_set_color_format(s_disp, LV_COLOR_FORMAT_RGB565);
+
+    const size_t draw_buf_bytes = LCD_W * LV_BUF_LINES * 2;
+    void* draw_buf = heap_caps_malloc(draw_buf_bytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    lv_display_set_buffers(s_disp, draw_buf, nullptr, draw_buf_bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
+    lv_display_set_flush_cb(s_disp, lv_disp_flush_cb);
+
+    esp_timer_create_args_t tick_args{};
+    tick_args.callback = lvgl_tick_cb;
+    tick_args.name = "lvgl_tick";
+    esp_timer_handle_t tick_timer = nullptr;
+    ESP_ERROR_CHECK(esp_timer_create(&tick_args, &tick_timer));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(tick_timer, 2000));
+
+    build_material_you_ui();
+
+    ESP_LOGI(TAG, "1.9\" ST7789 Material You LVGL 9 UI initialized (320x170, gap=%d,%d)", cfg.gap_x, cfg.gap_y);
+    xTaskCreatePinnedToCore(lvgl_ui_task, "lvgl_ui", 6144, nullptr, 2, nullptr, 1);
 }
