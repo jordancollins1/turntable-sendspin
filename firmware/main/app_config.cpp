@@ -79,6 +79,7 @@ void app_config_init() {
     s_cfg.threshold_dbfs = static_cast<float>(nvs_get_i32_or(h, "thresh_x10", -450)) / 10.0f;
     s_cfg.present_hold_ms = nvs_get_u32_or(h, "pres_ms", 600);
     s_cfg.absent_hold_ms = nvs_get_u32_or(h, "abs_ms", 15000);
+    s_cfg.usb_swap_dp_dm = nvs_get_u8_or(h, "usb_swap", 1) != 0;
 
     s_cfg.shazam_url = nvs_get_str_or(h, "shaz_url", "");
     s_cfg.auto_recognize = nvs_get_u8_or(h, "auto_rec", 1) != 0;
@@ -141,6 +142,7 @@ bool app_config_save(const AppConfig& in) {
     nvs_set_i32(h, "thresh_x10", static_cast<int32_t>(cfg.threshold_dbfs * 10.0f));
     nvs_set_u32(h, "pres_ms", cfg.present_hold_ms);
     nvs_set_u32(h, "abs_ms", cfg.absent_hold_ms);
+    nvs_set_u8(h, "usb_swap", cfg.usb_swap_dp_dm ? 1 : 0);
 
     nvs_set_str(h, "shaz_url", cfg.shazam_url.c_str());
     nvs_set_u8(h, "auto_rec", cfg.auto_recognize ? 1 : 0);

@@ -15,10 +15,11 @@ struct AppConfig {
     uint16_t sendspin_port = 8928;
     std::string sendspin_server_url;     // Optional manual ws://HA_IP:8928/sendspin; empty = mDNS discovery
 
-    // Audio detection (needle drop / silence)
+    // Audio detection (needle drop / silence) & USB Host PHY
     float threshold_dbfs = -45.0f;       // Signal present threshold in dBFS
     uint32_t present_hold_ms = 600;      // Audio must stay above threshold this long to trigger
     uint32_t absent_hold_ms = 15000;     // Silence duration before marking idle
+    bool usb_swap_dp_dm = true;          // Hardware USB_WRAP D+/D- swap (GPIO19=D+, GPIO20=D-)
 
     // Unraid Shazam companion (optional — audio NEVER goes through Unraid)
     std::string shazam_url;              // e.g. "http://192.168.1.50:8383"

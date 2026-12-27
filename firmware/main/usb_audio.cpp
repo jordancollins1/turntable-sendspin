@@ -6,10 +6,12 @@
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_private/usb_phy.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "hal/usb_wrap_ll.h"
 #include "usb/uac_host.h"
 #include "usb/usb_host.h"
 
@@ -72,12 +74,30 @@ static void uac_device_cb(uac_host_device_handle_t handle, const uac_host_device
     }
 }
 
+static usb_phy_handle_t s_phy_hdl = nullptr;
+
 static void usb_host_lib_task(void*) {
+    AppConfig cfg = app_config_get();
+
+    // Configure internal USB-OTG FSLS PHY ourselves so we can engage the ESP32-S3's
+    // hardware USB_WRAP D+/D- swap mux before the Host stack starts detecting devices.
+    usb_phy_config_t phy_cfg{};
+    phy_cfg.controller = USB_PHY_CTRL_OTG;
+    phy_cfg.target = USB_PHY_TARGET_INT;
+    phy_cfg.otg_mode = USB_OTG_MODE_HOST;
+    phy_cfg.otg_speed = USB_PHY_SPEED_UNDEFINED;
+    ESP_ERROR_CHECK(usb_new_phy(&phy_cfg, &s_phy_hdl));
+
+    usb_wrap_ll_phy_enable_pin_exchg(&USB_WRAP, cfg.usb_swap_dp_dm);
+
     usb_host_config_t host_cfg{};
-    host_cfg.skip_phy_setup = false;
+    host_cfg.skip_phy_setup = true;
     host_cfg.intr_flags = ESP_INTR_FLAG_LEVEL1;
     ESP_ERROR_CHECK(usb_host_install(&host_cfg));
-    ESP_LOGI(TAG, "USB Host library installed (D- = GPIO19, D+ = GPIO20)");
+    ESP_LOGI(TAG, "USB Host library installed (swap_dp_dm=%s -> D-=%s, D+=%s)",
+             cfg.usb_swap_dp_dm ? "ON" : "OFF",
+             cfg.usb_swap_dp_dm ? "GPIO20" : "GPIO19",
+             cfg.usb_swap_dp_dm ? "GPIO19" : "GPIO20");
 
     while (true) {
         uint32_t event_flags = 0;

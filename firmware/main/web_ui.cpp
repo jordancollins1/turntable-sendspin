@@ -124,6 +124,7 @@ button.danger{background:#472222;color:#ffb4ae;border:1px solid #6b2f2f}
     </div>
     <label class="chk"><input type="checkbox" id="flip_display"> Flip ST7789 180&deg;</label>
     <label class="chk"><input type="checkbox" id="invert_colors"> Invert IPS Colors</label>
+    <label class="chk"><input type="checkbox" id="usb_swap_dp_dm"> Swap USB D+/D&minus; (GPIO 19 &harr; 20)</label>
   </section>
 
   <section class="card">
@@ -180,6 +181,7 @@ async function loadConfig(){
    'shazam_url','recognize_interval_s','ha_url','ha_webhook_id','ha_script_entity'].forEach(k=>{if($(k))$(k).value=c[k]??''});
   $('flip_display').checked=!!c.flip_display;
   $('invert_colors').checked=!!c.invert_colors;
+  $('usb_swap_dp_dm').checked=!!c.usb_swap_dp_dm;
   $('auto_recognize').checked=!!c.auto_recognize;
   $('hdr-name').textContent=c.device_name||'Turntable';
 }
@@ -220,6 +222,7 @@ async function saveConfig(reboot){
     gap_y:Number($('gap_y').value)||0,
     flip_display:$('flip_display').checked,
     invert_colors:$('invert_colors').checked,
+    usb_swap_dp_dm:$('usb_swap_dp_dm').checked,
     shazam_url:$('shazam_url').value.trim(),
     auto_recognize:$('auto_recognize').checked,
     recognize_interval_s:Number($('recognize_interval_s').value)||40,
@@ -362,6 +365,7 @@ static esp_err_t handle_get_config(httpd_req_t* req) {
     doc["gap_y"] = cfg.gap_y;
     doc["flip_display"] = cfg.flip_display;
     doc["invert_colors"] = cfg.invert_colors;
+    doc["usb_swap_dp_dm"] = cfg.usb_swap_dp_dm;
     return send_json(req, doc);
 }
 
@@ -410,6 +414,7 @@ static esp_err_t handle_post_config(httpd_req_t* req) {
     if (doc["gap_y"].is<int16_t>()) next.gap_y = doc["gap_y"].as<int16_t>();
     if (doc["flip_display"].is<bool>()) next.flip_display = doc["flip_display"].as<bool>();
     if (doc["invert_colors"].is<bool>()) next.invert_colors = doc["invert_colors"].as<bool>();
+    if (doc["usb_swap_dp_dm"].is<bool>()) next.usb_swap_dp_dm = doc["usb_swap_dp_dm"].as<bool>();
 
     bool ok = app_config_save(next);
     if (ok) {
@@ -421,7 +426,8 @@ static esp_err_t handle_post_config(httpd_req_t* req) {
                        (next.wifi_pass != cur.wifi_pass) ||
                        (next.codec != cur.codec) ||
                        (next.sendspin_port != cur.sendspin_port) ||
-                       (next.sendspin_server_url != cur.sendspin_server_url);
+                       (next.sendspin_server_url != cur.sendspin_server_url) ||
+                       (next.usb_swap_dp_dm != cur.usb_swap_dp_dm);
 
     JsonDocument resp;
     resp["ok"] = ok;
