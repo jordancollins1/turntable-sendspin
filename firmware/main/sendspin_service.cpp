@@ -212,6 +212,7 @@ static void sendspin_task(void*) {
     s_cfg.bit_depth = 16;
     s_cfg.chunk_duration_ms = 20;      // Low-latency 20 ms chunks
     s_cfg.capture_buffer_ms = 300;     // Absorbs short Wi-Fi hiccups without adding latency
+    s_cfg.line_sense = true;           // Required by published sendspin-cpp so set_signal() triggers MA auto-play!
     s_cfg.buffer_location = MemoryLocation::PREFER_EXTERNAL;
     s_cfg.psram_stack = true;
     s_cfg.priority = 4;

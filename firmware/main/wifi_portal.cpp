@@ -102,7 +102,8 @@ static void start_captive_dns() {
 }
 
 void wifi_portal_update_mdns(const std::string& host, const std::string& friendly_name, uint16_t sendspin_port) {
-    if (!s_mdns_started) {
+    bool first_init = !s_mdns_started;
+    if (first_init) {
         if (mdns_init() != ESP_OK) {
             ESP_LOGW(TAG, "mDNS init failed");
             return;
@@ -113,10 +114,12 @@ void wifi_portal_update_mdns(const std::string& host, const std::string& friendl
     mdns_hostname_set(host.c_str());
     mdns_instance_name_set(friendly_name.c_str());
 
-    mdns_service_remove("_http", "_tcp");
+    if (!first_init) {
+        mdns_service_remove("_http", "_tcp");
+        mdns_service_remove("_sendspin", "_tcp");
+    }
     mdns_service_add(friendly_name.c_str(), "_http", "_tcp", 80, nullptr, 0);
 
-    mdns_service_remove("_sendspin", "_tcp");
     mdns_txt_item_t txt[] = {
         {"path", "/sendspin"},
         {"name", friendly_name.c_str()},
