@@ -107,14 +107,6 @@ public:
         esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
     }
 
-    void on_name_changed(std::string_view name) override {
-        auto cfg = app_config_get();
-        cfg.device_name = std::string(name);
-        app_config_save(cfg);
-        wifi_portal_update_mdns(cfg.mdns_host, cfg.device_name, cfg.sendspin_port);
-        ESP_LOGI(TAG, "Server renamed source to '%s'", cfg.device_name.c_str());
-    }
-
     void on_pairing_attempt(std::string_view server_id) override {
         ESP_LOGI(TAG, "Pairing started with server %.*s",
                  static_cast<int>(server_id.size()), server_id.data());
@@ -199,7 +191,6 @@ static void sendspin_task(void*) {
     c_cfg.product_name = "ESP32-S3 Turntable Controller";
     c_cfg.manufacturer = "DIY";
     c_cfg.software_version = "1.0.0";
-    c_cfg.name_adjustable = true;
     c_cfg.server_port = cfg.sendspin_port;
     c_cfg.httpd_ctrl_port = 0; // Uses ESP_HTTPD_DEF_CTRL_PORT + 1 so port 80 Web UI never conflicts
     c_cfg.pairing_code_out_channels = {SendspinPairingCodeChannel::DISPLAY};

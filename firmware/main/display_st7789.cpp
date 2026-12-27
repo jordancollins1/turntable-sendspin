@@ -489,7 +489,7 @@ void display_st7789_init() {
     io_cfg.spi_mode = 0;
     io_cfg.trans_queue_depth = 10;
     ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(
-        reinterpret_cast<esp_lcd_spi_bus_handle_t>(SPI2_HOST), &io_cfg, &io_handle));
+        static_cast<esp_lcd_spi_bus_handle_t>(SPI2_HOST), &io_cfg, &io_handle));
 
     esp_lcd_panel_dev_config_t panel_cfg{};
     panel_cfg.reset_gpio_num = PIN_RST;

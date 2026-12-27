@@ -130,7 +130,7 @@ static bool fetch_and_decode_art(const std::string& art_url) {
     jcfg.indata_size = jpeg.size();
     jcfg.outbuf = reinterpret_cast<uint8_t*>(decoded);
     jcfg.outbuf_size = ART_RGB565_BYTES;
-    jcfg.out_format = JPEG_IMAGE_OUT_FORMAT_RGB565;
+    jcfg.out_format = JPEG_IMAGE_FORMAT_RGB565;
     jcfg.out_scale = JPEG_IMAGE_SCALE_0;
     jcfg.flags.swap_color_bytes = 1; // Big-endian RGB565 directly for SPI ST7789
 
