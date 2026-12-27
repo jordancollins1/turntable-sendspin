@@ -35,12 +35,13 @@ static constexpr gpio_num_t PIN_BL   = GPIO_NUM_9;
 // 1.9" ST7789V2 panel in landscape (320 x 170)
 static constexpr int LCD_W = 320;
 static constexpr int LCD_H = 170;
-static constexpr int LV_BUF_LINES = 24;
+static constexpr int LV_BUF_LINES = 20;
 static constexpr int ART_CARD_SZ = 144; // Fits cleanly with 13px top/bottom breathing room!
 static constexpr int EQ_BARS = 10;
 
 static esp_lcd_panel_handle_t s_panel = nullptr;
 static SemaphoreHandle_t s_lv_mutex = nullptr;
+static SemaphoreHandle_t s_dma_done_sem = nullptr;
 static lv_display_t* s_disp = nullptr;
 
 // Material You UI widgets
@@ -165,13 +166,28 @@ static void lvgl_tick_cb(void*) {
     lv_tick_inc(2);
 }
 
+static bool IRAM_ATTR lcd_trans_done_cb(esp_lcd_panel_io_handle_t, esp_lcd_panel_io_event_data_t*, void*) {
+    BaseType_t woken = pdFALSE;
+    if (s_dma_done_sem) {
+        xSemaphoreGiveFromISR(s_dma_done_sem, &woken);
+    }
+    return woken == pdTRUE;
+}
+
 static void lv_disp_flush_cb(lv_display_t* disp, const lv_area_t* area, uint8_t* px_map) {
     if (s_panel) {
         uint32_t w = static_cast<uint32_t>(area->x2 - area->x1 + 1);
         uint32_t h = static_cast<uint32_t>(area->y2 - area->y1 + 1);
         // SPI ST7789 expects big-endian RGB565; swap in-place on the internal DMA tile buffer
         lv_draw_sw_rgb565_swap(px_map, w * h);
-        esp_lcd_panel_draw_bitmap(s_panel, area->x1, area->y1, area->x2 + 1, area->y2 + 1, px_map);
+        // Drain any stale semaphore token before kicking off DMA
+        xSemaphoreTake(s_dma_done_sem, 0);
+        esp_err_t err = esp_lcd_panel_draw_bitmap(
+            s_panel, area->x1, area->y1, area->x2 + 1, area->y2 + 1, px_map);
+        if (err == ESP_OK) {
+            // Wait until SPI DMA finishes reading px_map so LVGL never overwrites an active transfer!
+            xSemaphoreTake(s_dma_done_sem, pdMS_TO_TICKS(100));
+        }
     }
     lv_display_flush_ready(disp);
 }
@@ -594,6 +610,7 @@ void display_st7789_apply_settings(uint8_t brightness, bool flip, bool invert, i
 void display_st7789_init() {
     auto cfg = app_config_get();
     s_lv_mutex = xSemaphoreCreateMutex();
+    s_dma_done_sem = xSemaphoreCreateBinary();
 
     // PWM Backlight on GPIO 9
     ledc_timer_config_t bl_timer{};
@@ -626,11 +643,12 @@ void display_st7789_init() {
     esp_lcd_panel_io_spi_config_t io_cfg{};
     io_cfg.dc_gpio_num = PIN_DC;
     io_cfg.cs_gpio_num = PIN_CS;
-    io_cfg.pclk_hz = 20 * 1000 * 1000;
+    io_cfg.pclk_hz = 16 * 1000 * 1000;
     io_cfg.lcd_cmd_bits = 8;
     io_cfg.lcd_param_bits = 8;
     io_cfg.spi_mode = 0;
     io_cfg.trans_queue_depth = 10;
+    io_cfg.on_color_trans_done = lcd_trans_done_cb;
     ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(
         static_cast<esp_lcd_spi_bus_handle_t>(SPI2_HOST), &io_cfg, &io_handle));
 
@@ -655,8 +673,9 @@ void display_st7789_init() {
     lv_display_set_color_format(s_disp, LV_COLOR_FORMAT_RGB565);
 
     const size_t draw_buf_bytes = LCD_W * LV_BUF_LINES * 2;
-    void* draw_buf = heap_caps_malloc(draw_buf_bytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-    lv_display_set_buffers(s_disp, draw_buf, nullptr, draw_buf_bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
+    void* draw_buf1 = heap_caps_malloc(draw_buf_bytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    void* draw_buf2 = heap_caps_malloc(draw_buf_bytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    lv_display_set_buffers(s_disp, draw_buf1, draw_buf2, draw_buf_bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
     lv_display_set_flush_cb(s_disp, lv_disp_flush_cb);
 
     esp_timer_create_args_t tick_args{};
