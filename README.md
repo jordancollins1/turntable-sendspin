@@ -1,41 +1,81 @@
-# Turntable Sendspin Bridge
+# ESP32-S3 Direct Sendspin Turntable Controller
 
-A small Unraid control plane for a USB turntable preamp connected to a Raspberry Pi Zero W. The service captures ALSA audio on the Pi over SSH, publishes it as a Sendspin source client, and provides a dashboard for diagnostics and Music Assistant status.
+A clean, from-scratch **ESP32-S3 N16R8** turntable controller that captures audio directly from an **ART USB Phono Plus (Project Series)** preamp over native USB Host (UAC 1.0), streams **directly to Home Assistant / Music Assistant via Sendspin (`source@v1`)** with zero Unraid audio hop, and drives a **1.9" 170×320 ST7789** now-playing display.
 
-## Unraid deployment
+```
+                     ┌──(Direct Sendspin FLAC/PCM/Opus, 20ms)──▶ HA / Music Assistant ──▶ Speaker Group
+                     │       (mDNS + Noise KKpsk2 + line_sense)
+ART USB Phono ─USB─▶ ESP32-S3 N16R8 ──SPI──▶ 1.9" ST7789 (Album art + Title + VU + PIN)
+                     │       ▲ (Track info + 160x160 baseline JPEG)
+                     └──(8-sec 16kHz WAV clip on new song)─────▶ Unraid Shazam Helper (Optional)
+                                                                       │
+                                                                       └──▶ HA sensor.turntable_now_playing
+```
 
-The GitHub Actions workflow publishes the image as `ghcr.io/jordancollins1/turntable-sendspin:latest` whenever `master` changes. In Unraid, use **Docker -> Add Container** and enter that image name, then add the ports, SSH volume, and environment variables below. For a local build instead, use `docker compose build`.
+---
 
-1. Add ports `8383:8383` and `8928:8928`.
-2. Copy `env.example` to `.env` and set the Pi and Music Assistant values.
-3. Mount `/mnt/user/appdata/turntable/ssh` into `/config/ssh` read-only. Place the SSH private key at `id_rsa`.
-4. Mount `/mnt/user/appdata/turntable/sendspin` into `/config/sendspin` read-write. This preserves the Sendspin identity and pairing records.
-5. Start the container.
-6. Open `http://UNRAID_IP:8383` and use **Test Raspberry Pi**.
-7. Click **Open pairing**, then pair the discovered source from Music Assistant's **Sendspin Source** provider.
+## Key Features
+- **Zero-hop low-latency audio:** Streams 20 ms chunks directly from the ESP32-S3 to Music Assistant via the official `sendspin/sendspin-cpp` library (`FLAC`, `PCM`, or `Opus`). No Pi Zero W, no SSH, no ALSA 500 ms buffer!
+- **Automatic needle-drop detection (`line_sense`):** Real-time RMS dBFS detector with configurable threshold & hold times signals `PRESENT`/`ABSENT` to Music Assistant (plus an optional direct HA webhook/script trigger).
+- **Hotspot Captive Portal + Local Web UI + Browser OTA:**
+  - First boot (or holding the **BOOT** button for 3 seconds) opens Wi-Fi AP **`Turntable-Setup`** (`http://192.168.4.1`) with automatic captive portal popup.
+  - Once on Wi-Fi, open **`http://turntable.local`** to tweak thresholds, codec, screen brightness/flip, Shazam URL, pairing, and flash future firmware `.bin` updates over Wi-Fi.
+- **1.9" ST7789 Now-Playing Screen:** Shows 160×160 album art (or spinning vinyl icon), track title/artist/album, live VU meter, Wi-Fi setup screen, and Sendspin 6-digit pairing PIN.
 
-Do not commit `.env`, SSH keys, or Music Assistant tokens. See `TURNtable_UNRAID.md` for the full setup and troubleshooting guide.
+---
 
-## Track metadata
+## 1. Hardware Wiring
+See **[WIRING.md](WIRING.md)** for the complete multimeter verification checklist for your 5-wire cut USB-B cable, 5V power filtering tips, and PSRAM-safe ST7789 GPIO pins.
 
-The dashboard supports manual artist, album, and track entry. This metadata is kept by the bridge for the current session and is the reliable option for vinyl.
+---
 
-The bridge is a Sendspin `source@v1` client, not a Sendspin Party server. After pairing, the turntable appears under Music Assistant **Live Inputs**.
+## 2. Building & Flashing the ESP32-S3 Firmware
 
-The default capture settings use 100 ms packets and a 400 ms jitter buffer to smooth Raspberry Pi Wi-Fi/SSH timing. Increase `CAPTURE_BUFFER_MS` to 600 or 800 if the Pi network is still unstable; this adds latency but does not change pitch or quality.
+### Option A: Zero-install build using Docker (Recommended on Windows)
+```powershell
+cd firmware
+docker run --rm -v "${PWD}:/project" -w /project espressif/idf:v5.5.5 bash -c "idf.py set-target esp32s3 && idf.py build"
+```
 
-The bridge also drains capture errors safely, applies a larger ALSA buffer on the Pi, and backpressures instead of dropping audio when the network falls behind.
+### Option B: Local ESP-IDF v5.5.5+ (CLI or VS Code ESP-IDF Extension)
+```powershell
+cd firmware
+idf.py set-target esp32s3
+idf.py build
+idf.py -p COMx flash monitor
+```
 
-Recognition is automatic and needs no API key. The bridge sends a rolling ~12 second audio sample to Shazam (through the free [ShazamIO](https://pypi.org/project/shazamio/) library) every 45 seconds by default and fills the metadata fields when a match is found. Change `RECOGNITION_INTERVAL` or set `AUTO_RECOGNIZE=false` in `.env` to adjust this. The **Recognize** button remains available for an immediate retry. ShazamIO is an unofficial, reverse-engineered client, so it can stop working if Shazam changes its API; manual metadata always works. If `shazamio` is not installed, the bridge still runs and recognition is simply disabled.
+### Flashing the Docker-built binaries on Windows (using `esptool`)
+Once built (either via Docker or downloaded from the GitHub Actions workflow artifact), flash once over USB (UART USB-C port on the S3 board):
+```powershell
+pip install esptool
+esptool --chip esp32s3 -p COMx -b 460800 --before default_reset --after hard_reset write_flash `
+  --flash_mode qio --flash_freq 80m --flash_size 16MB `
+  0x0 firmware/build/bootloader/bootloader.bin `
+  0x8000 firmware/build/partition_table/partition-table.bin `
+  0x20000 firmware/build/turntable_sendspin.bin
+```
+After the first USB flash, all future updates can be uploaded straight from **`http://turntable.local`** using the **OTA Firmware Update** button!
 
-Recognized metadata is shown on the dashboard and available at `/api/status`. Music Assistant's Sendspin Source plugin does not currently take now-playing metadata from a source client.
+---
 
-## Home Assistant now-playing sensor
+## 3. First-Time Setup & Pairing With Music Assistant
 
-When `MA_URL` and `MA_TOKEN` point at Home Assistant (URL plus a long-lived access token), the bridge publishes the current track to `sensor.turntable_now_playing` (change it with `HA_SENSOR`, or set `HA_PUBLISH=false` to turn it off). The sensor's state is the track title, with `artist`, `album` and `source` as attributes. Recognized tracks also set `entity_picture` to the album cover URL from Shazam, so Home Assistant entity and media cards show the art; manually entered tracks have no art. It updates whenever metadata is recognized, set manually or cleared, and is re-sent every recognition interval so it reappears after a Home Assistant restart. The sensor is created through Home Assistant's REST API, so it has no unique ID and can't be edited from the UI.
+1. Power the ESP32-S3 via its **UART USB-C port** (5V / 2A+ PSU). The ST7789 will show **`WIFI SETUP MODE — Turntable-Setup`**.
+2. Join **`Turntable-Setup`** from your phone or PC and enter your Wi-Fi credentials in the captive portal, then click **Save & Reboot**.
+3. Open **`http://turntable.local`** (or the IP shown at the bottom right of the ST7789).
+4. Click **Open Pairing (5m)** (or short-press the **BOOT** button on the ESP32).
+5. In **Music Assistant → Settings → Providers → Sendspin**, add/pair the discovered **Turntable** source and enter the 6-digit PIN displayed on the ST7789 screen / Web UI.
+6. In Music Assistant, enable **Auto-play** on the Turntable live input targeting your desired speaker group (or use the optional HA webhook/script fields in the ESP32 Web UI).
 
-## Troubleshooting
+---
 
-- **Test Raspberry Pi** shows the raw SSH/`arecord -l` output, including SSH errors such as host-key or permission failures.
-- **"Waiting for Music Assistant" after a restart or network change:** the bridge only listens and advertises itself over mDNS, so Music Assistant must be able to discover and reach port 8928. Run the container on the host network or a custom network with its own LAN IP, then reload the Sendspin Source provider in Music Assistant and click **Open pairing**.
-- **Capture keeps dropping:** SSH keepalives detect a dead Pi connection within about 15 seconds. On the Pi Zero W, disabling wifi power saving helps: `sudo iw dev wlan0 set power_save off`.
+## 4. Optional: Unraid Shazam & Album Art Helper
+Live audio **never** passes through Unraid. If you want automatic song recognition + 160×160 album art on the ST7789 + Home Assistant `sensor.turntable_now_playing`:
+
+```bash
+cd unraid-shazam
+cp .env.example .env   # Fill in HA_URL and HA_TOKEN
+docker compose up -d --build
+```
+Then enter `http://<UNRAID_IP>:8383` into the **Unraid Shazam Service URL** field on `http://turntable.local` and click **Save Settings**.

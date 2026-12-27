@@ -1,0 +1,15 @@
+services:
+  turntable-shazam:
+    build: .
+    image: turntable-shazam:latest
+    container_name: turntable-shazam
+    restart: unless-stopped
+    ports:
+      - "8383:8383"
+    environment:
+      PORT: 8383
+      TURNTABLE_NAME: ${TURNTABLE_NAME:-Turntable}
+      HA_URL: ${HA_URL:-http://homeassistant.local:8123}
+      HA_TOKEN: ${HA_TOKEN:-}
+      HA_SENSOR: ${HA_SENSOR:-sensor.turntable_now_playing}
+      ART_SIZE: ${ART_SIZE:-160}

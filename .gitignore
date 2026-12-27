@@ -1,6 +1,11 @@
-__pycache__/
-*.py[cod]
 .env
-.env.*
-!.env.example
-.vscode/
+__pycache__/
+*.pyc
+firmware/build/
+firmware/managed_components/
+firmware/dependencies.lock
+firmware/sdkconfig
+firmware/sdkconfig.old
+cad/*.FCBak
+cad/*_views.png
+cad/*_section*

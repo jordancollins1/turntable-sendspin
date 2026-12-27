@@ -1,4 +1,4 @@
-name: Publish container image
+name: Publish Unraid Shazam Helper
 
 on:
   push:
@@ -40,7 +40,7 @@ jobs:
       - name: Build and publish
         uses: docker/build-push-action@v6
         with:
-          context: .
+          context: ./unraid-shazam
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

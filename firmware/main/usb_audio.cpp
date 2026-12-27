@@ -1,0 +1,390 @@
+#include "usb_audio.hpp"
+
+#include "app_config.hpp"
+#include "app_state.hpp"
+#include "sendspin_service.hpp"
+
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "usb/uac_host.h"
+#include "usb/usb_host.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+static const char* TAG = "usb_audio";
+
+// ART USB Phono Plus native UAC 1.0 format: 48 kHz, 16-bit, stereo
+static constexpr uint32_t TARGET_SAMPLE_RATE = 48000;
+static constexpr uint8_t TARGET_BIT_DEPTH = 16;
+static constexpr uint8_t TARGET_CHANNELS = 2;
+static constexpr uint32_t CHUNK_MS = 20;
+static constexpr size_t CHUNK_BYTES = (TARGET_SAMPLE_RATE / 1000) * CHUNK_MS * TARGET_CHANNELS * (TARGET_BIT_DEPTH / 8); // 3840 bytes
+
+// Shazam ring buffer: 10 seconds of 16 kHz / 16-bit / mono (~320 KB in PSRAM)
+static constexpr uint32_t SHAZAM_RATE = 16000;
+static constexpr uint32_t SHAZAM_DECIMATION = TARGET_SAMPLE_RATE / SHAZAM_RATE; // 3
+static constexpr size_t SHAZAM_RING_SAMPLES = SHAZAM_RATE * 10;
+
+static int16_t* s_shazam_ring = nullptr;
+static size_t s_shazam_write_pos = 0;
+static size_t s_shazam_filled = 0;
+static SemaphoreHandle_t s_shazam_lock = nullptr;
+
+enum class UacEvtKind : uint8_t {
+    RX_CONNECTED,
+    RX_DISCONNECTED,
+};
+
+struct UacEvt {
+    UacEvtKind kind;
+    uint8_t addr;
+    uint8_t iface_num;
+    uac_host_device_handle_t handle;
+};
+
+static QueueHandle_t s_uac_evt_q = nullptr;
+static uac_host_device_handle_t s_rx_handle = nullptr;
+static SemaphoreHandle_t s_rx_handle_lock = nullptr;
+static volatile bool s_rx_ready = false;
+
+static void uac_driver_cb(uint8_t addr, uint8_t iface_num, const uac_host_driver_event_t event, void*) {
+    if (event == UAC_HOST_DRIVER_EVENT_RX_CONNECTED) {
+        UacEvt e{UacEvtKind::RX_CONNECTED, addr, iface_num, nullptr};
+        xQueueSend(s_uac_evt_q, &e, 0);
+    } else if (event == UAC_HOST_DRIVER_EVENT_TX_CONNECTED) {
+        ESP_LOGI(TAG, "Ignoring USB playback (TX) interface %u on addr %u", iface_num, addr);
+    }
+}
+
+static void uac_device_cb(uac_host_device_handle_t handle, const uac_host_device_event_t event, void*) {
+    if (event == UAC_HOST_DRIVER_EVENT_DISCONNECTED) {
+        s_rx_ready = false;
+        UacEvt e{UacEvtKind::RX_DISCONNECTED, 0, 0, handle};
+        xQueueSend(s_uac_evt_q, &e, 0);
+    } else if (event == UAC_HOST_DEVICE_EVENT_TRANSFER_ERROR) {
+        ESP_LOGW(TAG, "USB UAC transfer error");
+    }
+}
+
+static void usb_host_lib_task(void*) {
+    usb_host_config_t host_cfg{};
+    host_cfg.skip_phy_setup = false;
+    host_cfg.intr_flags = ESP_INTR_FLAG_LEVEL1;
+    ESP_ERROR_CHECK(usb_host_install(&host_cfg));
+    ESP_LOGI(TAG, "USB Host library installed (D- = GPIO19, D+ = GPIO20)");
+
+    while (true) {
+        uint32_t event_flags = 0;
+        usb_host_lib_handle_events(portMAX_DELAY, &event_flags);
+        if (event_flags & USB_HOST_LIB_EVENT_FLAGS_NO_CLIENTS) {
+            usb_host_device_free_all();
+        }
+    }
+}
+
+static std::string wchar_to_ascii(const wchar_t* ws, size_t max_len) {
+    std::string out;
+    out.reserve(max_len);
+    for (size_t i = 0; i < max_len && ws[i] != 0; ++i) {
+        out.push_back((ws[i] >= 32 && ws[i] < 127) ? static_cast<char>(ws[i]) : '?');
+    }
+    return out;
+}
+
+static void uac_manager_task(void*) {
+    // Wait briefly for usb_host_install() to finish
+    vTaskDelay(pdMS_TO_TICKS(150));
+
+    uac_host_driver_config_t uac_cfg{};
+    uac_cfg.create_background_task = true;
+    uac_cfg.task_priority = 6;
+    uac_cfg.stack_size = 4096;
+    uac_cfg.core_id = 0;
+    uac_cfg.callback = uac_driver_cb;
+    uac_cfg.callback_arg = nullptr;
+    ESP_ERROR_CHECK(uac_host_install(&uac_cfg));
+    ESP_LOGI(TAG, "USB UAC Host driver ready — waiting for ART USB Phono Plus");
+
+    UacEvt evt{};
+    while (xQueueReceive(s_uac_evt_q, &evt, portMAX_DELAY) == pdTRUE) {
+        if (evt.kind == UacEvtKind::RX_CONNECTED) {
+            if (s_rx_handle != nullptr) {
+                ESP_LOGW(TAG, "RX device already open; ignoring duplicate connect");
+                continue;
+            }
+
+            uac_host_device_config_t dev_cfg{};
+            dev_cfg.addr = evt.addr;
+            dev_cfg.iface_num = evt.iface_num;
+            dev_cfg.buffer_size = CHUNK_BYTES * 8;      // 160 ms PSRAM ring inside UAC driver
+            dev_cfg.buffer_threshold = CHUNK_BYTES;     // Wake every 20 ms
+            dev_cfg.callback = uac_device_cb;
+            dev_cfg.callback_arg = nullptr;
+            dev_cfg.buffer_heap_caps = MALLOC_CAP_SPIRAM;
+
+            uac_host_device_handle_t handle = nullptr;
+            esp_err_t err = uac_host_device_open(&dev_cfg, &handle);
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "uac_host_device_open failed: %s", esp_err_to_name(err));
+                continue;
+            }
+
+            uac_host_printf_device_param(handle);
+
+            uac_host_dev_info_t info{};
+            std::string product = "USB Audio Preamp";
+            if (uac_host_get_device_info(handle, &info) == ESP_OK) {
+                std::string p = wchar_to_ascii(info.iProduct, UAC_STR_DESC_MAX_LENGTH);
+                if (!p.empty()) product = p;
+                ESP_LOGI(TAG, "Connected USB audio RX: '%s' (VID=0x%04x PID=0x%04x)",
+                         product.c_str(), info.VID, info.PID);
+            }
+
+            // Start 48 kHz 16-bit stereo (native for ART USB Phono Plus); fall back to 44.1 kHz if needed
+            uac_host_stream_config_t stream_cfg{};
+            stream_cfg.channels = TARGET_CHANNELS;
+            stream_cfg.bit_resolution = TARGET_BIT_DEPTH;
+            stream_cfg.sample_freq = TARGET_SAMPLE_RATE;
+            stream_cfg.flags = 0;
+
+            err = uac_host_device_start(handle, &stream_cfg);
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "48kHz start failed (%s), retrying 44.1kHz...", esp_err_to_name(err));
+                stream_cfg.sample_freq = 44100;
+                err = uac_host_device_start(handle, &stream_cfg);
+            }
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "Failed to start UAC RX stream: %s", esp_err_to_name(err));
+                uac_host_device_close(handle);
+                continue;
+            }
+
+            // Try to unmute / set unity capture gain if the preamp exposes a feature unit
+            uac_host_device_set_mute(handle, false);
+            uac_host_device_set_volume(handle, 100);
+
+            xSemaphoreTake(s_rx_handle_lock, portMAX_DELAY);
+            s_rx_handle = handle;
+            s_rx_ready = true;
+            xSemaphoreGive(s_rx_handle_lock);
+
+            auto& st = app_state();
+            xSemaphoreTake(st.lock, portMAX_DELAY);
+            st.usb_product = product;
+            st.sample_rate = stream_cfg.sample_freq;
+            st.channels = stream_cfg.channels;
+            xSemaphoreGive(st.lock);
+            st.usb_connected.store(true);
+            ESP_LOGI(TAG, "USB RX capture active: %lu Hz / %u-bit / %u ch",
+                     static_cast<unsigned long>(stream_cfg.sample_freq),
+                     stream_cfg.bit_resolution, stream_cfg.channels);
+        } else if (evt.kind == UacEvtKind::RX_DISCONNECTED) {
+            ESP_LOGW(TAG, "USB audio preamp disconnected");
+            s_rx_ready = false;
+
+            xSemaphoreTake(s_rx_handle_lock, portMAX_DELAY);
+            uac_host_device_handle_t h = s_rx_handle;
+            s_rx_handle = nullptr;
+            xSemaphoreGive(s_rx_handle_lock);
+
+            if (h) {
+                uac_host_device_stop(h);
+                uac_host_device_close(h);
+            }
+
+            auto& st = app_state();
+            st.usb_connected.store(false);
+            st.signal_present.store(false);
+            st.rms_dbfs.store(-96.0f);
+            st.peak_dbfs.store(-96.0f);
+            xSemaphoreTake(st.lock, portMAX_DELAY);
+            st.usb_product.clear();
+            xSemaphoreGive(st.lock);
+        }
+    }
+}
+
+static void push_shazam_samples(const int16_t* stereo_samples, size_t frame_count) {
+    if (!s_shazam_ring || !s_shazam_lock) return;
+
+    xSemaphoreTake(s_shazam_lock, portMAX_DELAY);
+    for (size_t i = 0; i + SHAZAM_DECIMATION <= frame_count; i += SHAZAM_DECIMATION) {
+        // Simple 3-frame boxcar average -> mono 16 kHz (acts as mild anti-alias filter)
+        int32_t acc = 0;
+        for (size_t k = 0; k < SHAZAM_DECIMATION; ++k) {
+            const size_t idx = (i + k) * 2;
+            acc += static_cast<int32_t>(stereo_samples[idx]) + static_cast<int32_t>(stereo_samples[idx + 1]);
+        }
+        s_shazam_ring[s_shazam_write_pos] = static_cast<int16_t>(acc / static_cast<int32_t>(SHAZAM_DECIMATION * 2));
+        s_shazam_write_pos = (s_shazam_write_pos + 1) % SHAZAM_RING_SAMPLES;
+        if (s_shazam_filled < SHAZAM_RING_SAMPLES) {
+            s_shazam_filled++;
+        }
+    }
+    xSemaphoreGive(s_shazam_lock);
+}
+
+static void usb_capture_task(void*) {
+    uint8_t* pcm_buf = static_cast<uint8_t*>(
+        heap_caps_malloc(CHUNK_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    if (!pcm_buf) {
+        pcm_buf = static_cast<uint8_t*>(malloc(CHUNK_BYTES));
+    }
+
+    uint64_t contrary_frames = 0;
+    uint32_t cfg_reload_counter = 0;
+    AppConfig cfg = app_config_get();
+
+    while (true) {
+        if (!s_rx_ready) {
+            contrary_frames = 0;
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+
+        // Refresh threshold / hold config every ~1 second without taking NVS locks
+        if (++cfg_reload_counter >= 50) {
+            cfg_reload_counter = 0;
+            cfg = app_config_get();
+        }
+
+        uac_host_device_handle_t handle = nullptr;
+        xSemaphoreTake(s_rx_handle_lock, portMAX_DELAY);
+        handle = s_rx_handle;
+        xSemaphoreGive(s_rx_handle_lock);
+        if (!handle) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+
+        uint32_t bytes_read = 0;
+        esp_err_t err = uac_host_device_read(handle, pcm_buf, CHUNK_BYTES, &bytes_read, pdMS_TO_TICKS(40));
+        if (err != ESP_OK || bytes_read < 4) {
+            continue;
+        }
+
+        // Align to whole stereo 16-bit frames (4 bytes/frame)
+        bytes_read &= ~3U;
+        const size_t frame_count = bytes_read / 4;
+        const auto* samples = reinterpret_cast<const int16_t*>(pcm_buf);
+
+        // 1. Forward immediately to Sendspin SourceRole (non-blocking, zero-copy to ring)
+        // Passing 0 stamps the buffer as ending now on Sendspin's synchronized clock.
+        sendspin_service_write_audio(pcm_buf, bytes_read, 0);
+
+        // 2. Meter RMS & Peak in dBFS for VU bar and line-sense hysteresis
+        double sum_sq = 0.0;
+        int32_t max_abs = 0;
+        const size_t sample_count = frame_count * 2;
+        for (size_t i = 0; i < sample_count; ++i) {
+            int32_t v = samples[i];
+            sum_sq += static_cast<double>(v) * static_cast<double>(v);
+            int32_t a = v < 0 ? -v : v;
+            if (a > max_abs) max_abs = a;
+        }
+        const double rms = std::sqrt(sum_sq / static_cast<double>(sample_count)) / 32768.0;
+        const double peak = static_cast<double>(max_abs) / 32768.0;
+        const float rms_db = (rms > 1e-6) ? static_cast<float>(20.0 * std::log10(rms)) : -96.0f;
+        const float peak_db = (peak > 1e-6) ? static_cast<float>(20.0 * std::log10(peak)) : -96.0f;
+
+        auto& st = app_state();
+        st.rms_dbfs.store(rms_db, std::memory_order_relaxed);
+        st.peak_dbfs.store(peak_db, std::memory_order_relaxed);
+        st.usb_frames_rx.fetch_add(static_cast<uint32_t>(frame_count), std::memory_order_relaxed);
+
+        // 3. Hysteresis line-sense (uses 3 dB lower drop threshold to prevent chattering on quiet passages)
+        const bool currently_present = st.signal_present.load(std::memory_order_relaxed);
+        const float active_thresh = currently_present ? (cfg.threshold_dbfs - 3.0f) : cfg.threshold_dbfs;
+        const bool loud = rms_db >= active_thresh;
+
+        if (loud == currently_present) {
+            contrary_frames = 0;
+        } else {
+            contrary_frames += frame_count;
+            const uint64_t hold_frames = static_cast<uint64_t>(st.sample_rate) *
+                                         (currently_present ? cfg.absent_hold_ms : cfg.present_hold_ms) / 1000ULL;
+            if (contrary_frames >= hold_frames) {
+                st.signal_present.store(loud, std::memory_order_relaxed);
+                contrary_frames = 0;
+                ESP_LOGI(TAG, "Line sense -> %s (RMS %.1f dBFS)", loud ? "PRESENT" : "ABSENT", rms_db);
+            }
+        }
+
+        // 4. Feed downsampled 16 kHz mono ring buffer for Shazam
+        push_shazam_samples(samples, frame_count);
+    }
+}
+
+void usb_audio_init() {
+    s_uac_evt_q = xQueueCreate(8, sizeof(UacEvt));
+    s_rx_handle_lock = xSemaphoreCreateMutex();
+    s_shazam_lock = xSemaphoreCreateMutex();
+
+    s_shazam_ring = static_cast<int16_t*>(
+        heap_caps_calloc(SHAZAM_RING_SAMPLES, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!s_shazam_ring) {
+        ESP_LOGW(TAG, "Could not allocate PSRAM Shazam ring buffer");
+    }
+
+    // Core 0: USB Host + UAC manager; Core 1: real-time audio read & metering
+    xTaskCreatePinnedToCore(usb_host_lib_task, "usb_host", 4096, nullptr, 6, nullptr, 0);
+    xTaskCreatePinnedToCore(uac_manager_task, "uac_mgr", 4096, nullptr, 5, nullptr, 0);
+    xTaskCreatePinnedToCore(usb_capture_task, "usb_cap", 4096, nullptr, 7, nullptr, 1);
+}
+
+bool usb_audio_snapshot_shazam_wav(std::vector<uint8_t>& out_wav, uint32_t seconds) {
+    if (!s_shazam_ring || !s_shazam_lock) return false;
+    seconds = std::clamp<uint32_t>(seconds, 4, 10);
+    const size_t wanted_samples = static_cast<size_t>(seconds) * SHAZAM_RATE;
+
+    xSemaphoreTake(s_shazam_lock, portMAX_DELAY);
+    if (s_shazam_filled < wanted_samples) {
+        xSemaphoreGive(s_shazam_lock);
+        return false;
+    }
+
+    const uint32_t pcm_bytes = static_cast<uint32_t>(wanted_samples * sizeof(int16_t));
+    out_wav.resize(44 + pcm_bytes);
+
+    // Standard 44-byte PCM WAV header (16 kHz, 16-bit, 1 channel)
+    auto write_u32 = [&](size_t off, uint32_t v) {
+        out_wav[off + 0] = v & 0xFF;
+        out_wav[off + 1] = (v >> 8) & 0xFF;
+        out_wav[off + 2] = (v >> 16) & 0xFF;
+        out_wav[off + 3] = (v >> 24) & 0xFF;
+    };
+    auto write_u16 = [&](size_t off, uint16_t v) {
+        out_wav[off + 0] = v & 0xFF;
+        out_wav[off + 1] = (v >> 8) & 0xFF;
+    };
+
+    memcpy(out_wav.data() + 0, "RIFF", 4);
+    write_u32(4, 36 + pcm_bytes);
+    memcpy(out_wav.data() + 8, "WAVEfmt ", 8);
+    write_u32(16, 16);                  // PCM fmt chunk size
+    write_u16(20, 1);                   // PCM format
+    write_u16(22, 1);                   // Mono
+    write_u32(24, SHAZAM_RATE);         // 16000 Hz
+    write_u32(28, SHAZAM_RATE * 2);     // Byte rate
+    write_u16(32, 2);                   // Block align
+    write_u16(34, 16);                  // Bits per sample
+    memcpy(out_wav.data() + 36, "data", 4);
+    write_u32(40, pcm_bytes);
+
+    size_t start_pos = (s_shazam_write_pos + SHAZAM_RING_SAMPLES - wanted_samples) % SHAZAM_RING_SAMPLES;
+    size_t first_part = std::min(wanted_samples, SHAZAM_RING_SAMPLES - start_pos);
+    memcpy(out_wav.data() + 44, s_shazam_ring + start_pos, first_part * sizeof(int16_t));
+    if (first_part < wanted_samples) {
+        memcpy(out_wav.data() + 44 + first_part * sizeof(int16_t),
+               s_shazam_ring, (wanted_samples - first_part) * sizeof(int16_t));
+    }
+
+    xSemaphoreGive(s_shazam_lock);
+    return true;
+}
