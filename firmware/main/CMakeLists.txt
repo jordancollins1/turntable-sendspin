@@ -1,6 +1,7 @@
 idf_component_register(
     SRCS
         "main.cpp"
+        "log_buffer.cpp"
         "app_config.cpp"
         "wifi_portal.cpp"
         "usb_audio.cpp"

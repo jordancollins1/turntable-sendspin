@@ -1,6 +1,7 @@
 #include "app_config.hpp"
 #include "app_state.hpp"
 #include "display_st7789.hpp"
+#include "log_buffer.hpp"
 #include "sendspin_service.hpp"
 #include "shazam_client.hpp"
 #include "usb_audio.hpp"
@@ -60,6 +61,7 @@ static void button_task(void*) {
 }
 
 extern "C" void app_main(void) {
+    log_buffer_init();
     ESP_LOGI(TAG, "=== ESP32-S3 Turntable Sendspin Controller booting ===");
 
     app_state_init();

@@ -3,6 +3,7 @@
 #include "app_config.hpp"
 #include "app_state.hpp"
 #include "display_st7789.hpp"
+#include "log_buffer.hpp"
 #include "sendspin_service.hpp"
 #include "shazam_client.hpp"
 #include "wifi_portal.hpp"
@@ -160,6 +161,11 @@ button.danger{background:#472222;color:#ffb4ae;border:1px solid #6b2f2f}
       <div class="note" id="ota-status">Client ID: <span id="st-cid">—</span></div>
     </div>
   </section>
+
+  <section class="card wide">
+    <h2>Live Wi-Fi Logs</h2>
+    <pre id="logs" style="margin:0;background:#0a0c0e;border:1px solid var(--line);border-radius:8px;padding:12px;max-height:260px;overflow:auto;font:12px/1.45 ui-monospace,monospace;color:#b8c0cc;white-space:pre-wrap">Loading logs...</pre>
+  </section>
 </div>
 </div>
 <div id="toast"></div>
@@ -243,6 +249,8 @@ async function uploadOta(){
 }
 
 loadConfig();pollStatus();setInterval(pollStatus,1200);
+async function pollLogs(){try{const t=await(await fetch('/api/logs')).text();const el=$('logs');const atBot=el.scrollTop+el.clientHeight>=el.scrollHeight-20;el.textContent=t||'No logs yet.';if(atBot)el.scrollTop=el.scrollHeight;}catch(e){}}
+pollLogs();setInterval(pollLogs,2500);
 </script>
 </body>
 </html>)HTML";
@@ -286,6 +294,12 @@ static esp_err_t handle_captive_redirect(httpd_req_t* req) {
     httpd_resp_set_status(req, "302 Found");
     httpd_resp_set_hdr(req, "Location", "http://192.168.4.1/");
     return httpd_resp_send(req, nullptr, 0);
+}
+
+static esp_err_t handle_logs(httpd_req_t* req) {
+    std::string text = log_buffer_snapshot();
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    return httpd_resp_send(req, text.c_str(), static_cast<ssize_t>(text.size()));
 }
 
 static esp_err_t handle_status(httpd_req_t* req) {
@@ -552,6 +566,7 @@ void web_ui_init() {
     reg("/hotspot-detect.html", HTTP_GET, handle_captive_redirect);
     reg("/connecttest.txt", HTTP_GET, handle_captive_redirect);
     reg("/api/status", HTTP_GET, handle_status);
+    reg("/api/logs", HTTP_GET, handle_logs);
     reg("/api/config", HTTP_GET, handle_get_config);
     reg("/api/config", HTTP_POST, handle_post_config);
     reg("/api/pairing/open", HTTP_POST, handle_pairing_open);

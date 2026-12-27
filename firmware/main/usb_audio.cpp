@@ -139,25 +139,58 @@ static void uac_manager_task(void*) {
 
             uac_host_dev_info_t info{};
             std::string product = "USB Audio Preamp";
+            uint32_t chosen_rate = TARGET_SAMPLE_RATE;
+            uint8_t chosen_ch = TARGET_CHANNELS;
+            uint8_t chosen_bits = TARGET_BIT_DEPTH;
             if (uac_host_get_device_info(handle, &info) == ESP_OK) {
                 std::string p = wchar_to_ascii(info.iProduct, UAC_STR_DESC_MAX_LENGTH);
                 if (!p.empty()) product = p;
-                ESP_LOGI(TAG, "Connected USB audio RX: '%s' (VID=0x%04x PID=0x%04x)",
-                         product.c_str(), info.VID, info.PID);
+                ESP_LOGI(TAG, "Connected USB audio RX: '%s' (VID=0x%04x PID=0x%04x, alts=%u)",
+                         product.c_str(), info.VID, info.PID, info.iface_alt_num);
+                // Inspect every alternate setting & log it for Wi-Fi diagnostics
+                bool found_exact = false;
+                for (uint8_t alt = 1; alt <= info.iface_alt_num; ++alt) {
+                    uac_host_dev_alt_param_t ap{};
+                    if (uac_host_get_device_alt_param(handle, alt, &ap) == ESP_OK) {
+                        ESP_LOGI(TAG, "  alt %u: fmt=%u ch=%u bits=%u freq_type=%u f0=%lu",
+                                 alt, ap.format, ap.channels, ap.bit_resolution, ap.sample_freq_type,
+                                 static_cast<unsigned long>(ap.sample_freq_type ? ap.sample_freq[0] : ap.sample_freq_lower));
+                        if (!found_exact && ap.channels == 2 && ap.bit_resolution == 16) {
+                            if (ap.sample_freq_type == 0) {
+                                if (TARGET_SAMPLE_RATE >= ap.sample_freq_lower && TARGET_SAMPLE_RATE <= ap.sample_freq_upper) {
+                                    chosen_rate = TARGET_SAMPLE_RATE;
+                                    found_exact = true;
+                                }
+                            } else {
+                                for (uint8_t fi = 0; fi < ap.sample_freq_type && fi < UAC_FREQ_NUM_MAX; ++fi) {
+                                    if (ap.sample_freq[fi] == 48000) { chosen_rate = 48000; found_exact = true; break; }
+                                    if (ap.sample_freq[fi] == 44100) { chosen_rate = 44100; }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
-            // Start 48 kHz 16-bit stereo (native for ART USB Phono Plus); fall back to 44.1 kHz if needed
+            // Start preferred stereo 16-bit rate (falls back across common rates if needed)
             uac_host_stream_config_t stream_cfg{};
-            stream_cfg.channels = TARGET_CHANNELS;
-            stream_cfg.bit_resolution = TARGET_BIT_DEPTH;
-            stream_cfg.sample_freq = TARGET_SAMPLE_RATE;
+            stream_cfg.channels = chosen_ch;
+            stream_cfg.bit_resolution = chosen_bits;
+            stream_cfg.sample_freq = chosen_rate;
             stream_cfg.flags = 0;
 
             err = uac_host_device_start(handle, &stream_cfg);
             if (err != ESP_OK) {
-                ESP_LOGW(TAG, "48kHz start failed (%s), retrying 44.1kHz...", esp_err_to_name(err));
-                stream_cfg.sample_freq = 44100;
-                err = uac_host_device_start(handle, &stream_cfg);
+                const uint32_t fallbacks[] = {48000, 44100, 32000, 16000};
+                for (uint32_t rate : fallbacks) {
+                    if (rate == chosen_rate) continue;
+                    ESP_LOGW(TAG, "Start @ %luHz failed (%s), trying %luHz...",
+                             static_cast<unsigned long>(stream_cfg.sample_freq),
+                             esp_err_to_name(err), static_cast<unsigned long>(rate));
+                    stream_cfg.sample_freq = rate;
+                    err = uac_host_device_start(handle, &stream_cfg);
+                    if (err == ESP_OK) break;
+                }
             }
             if (err != ESP_OK) {
                 ESP_LOGE(TAG, "Failed to start UAC RX stream: %s", esp_err_to_name(err));
