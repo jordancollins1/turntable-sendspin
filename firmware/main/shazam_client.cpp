@@ -12,6 +12,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 #include "jpeg_decoder.h"
 
 #include <algorithm>
@@ -350,8 +351,17 @@ static void shazam_task(void*) {
 }
 
 void shazam_client_init() {
-    // Lowest priority on Core 0 so HTTP + JPEG decoding never preempts USB audio or Sendspin
-    xTaskCreatePinnedToCore(shazam_task, "shazam_cli", 8192, nullptr, 1, nullptr, 0);
+    // Lowest priority on Core 0, stack in PSRAM so internal DRAM stays spacious for Wi-Fi/USB/Sendspin
+    BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(
+        shazam_task, "shazam_cli", 8192, nullptr, 1, nullptr, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (ok != pdPASS) {
+        ok = xTaskCreatePinnedToCore(shazam_task, "shazam_cli", 8192, nullptr, 1, nullptr, 0);
+    }
+    if (ok != pdPASS) {
+        ESP_LOGE(TAG, "Failed to start shazam_cli task (out of memory)!");
+    } else {
+        ESP_LOGI(TAG, "Shazam & HA trigger task started");
+    }
 }
 
 void shazam_client_trigger_now() {

@@ -9,11 +9,13 @@
 #include "wifi_portal.hpp"
 
 #include "driver/gpio.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 
 static const char* TAG = "turntable_main";
 static constexpr gpio_num_t PIN_BOOT_BTN = GPIO_NUM_0;
@@ -88,10 +90,13 @@ extern "C" void app_main(void) {
     shazam_client_init();
 
     // 7. Physical BOOT button handler
-    xTaskCreatePinnedToCore(button_task, "boot_btn", 3072, nullptr, 2, nullptr, 0);
+    xTaskCreatePinnedToCoreWithCaps(
+        button_task, "boot_btn", 3072, nullptr, 2, nullptr, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 
     // Confirm OTA image healthy once all subsystems (Display, Wi-Fi, Web UI, Sendspin, USB) initialized cleanly
     esp_ota_mark_app_valid_cancel_rollback();
 
-    ESP_LOGI(TAG, "All subsystems initialized");
+    ESP_LOGI(TAG, "All subsystems initialized (free internal DRAM: %u KB, PSRAM: %u KB)",
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024),
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
 }
