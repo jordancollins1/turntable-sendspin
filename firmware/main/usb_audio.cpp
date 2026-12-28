@@ -6,6 +6,7 @@
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_private/usb_phy.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -341,9 +342,27 @@ static void usb_capture_task(void*) {
     uint32_t hprt_poll_div = 0;
     AppConfig cfg = app_config_get();
 
+    // PLL-disciplined sample clock in esp_timer_get_time() domain:
+    // Keeps capture_time_us jitter < 0.2 ms so aiosendspin's 15 ms _GAP_THRESHOLD_US
+    // NEVER inserts false silence gaps when FreeRTOS/USB read wakeups jitter!
+    double stream_clock_us = 0.0;
+    bool clock_anchored = false;
+    int64_t last_read_us = 0;
+
+    // 10-second live streaming diagnostics (only logs while Sendspin is streaming)
+    int64_t stat_window_start_us = 0;
+    uint64_t stat_frames = 0;
+    int64_t stat_max_gap_us = 0;
+    uint32_t stat_pll_resets = 0;
+    uint32_t stat_last_drops = 0;
+    double stat_last_err_us = 0.0;
+
     while (true) {
         if (!s_rx_ready) {
             contrary_frames = 0;
+            clock_anchored = false;
+            last_read_us = 0;
+            stat_window_start_us = 0;
             if (++hprt_poll_div >= 20) { // Check every ~1 s while waiting for preamp
                 hprt_poll_div = 0;
                 uint32_t cur = REG_READ(USB_DWC_HPRT_ADDR) & 0x00061DF5U;
@@ -377,14 +396,74 @@ static void usb_capture_task(void*) {
             continue;
         }
 
+        const int64_t now_us = esp_timer_get_time();
+
         // Align to whole stereo 16-bit frames (4 bytes/frame)
         bytes_read &= ~3U;
         const size_t frame_count = bytes_read / 4;
         const auto* samples = reinterpret_cast<const int16_t*>(pcm_buf);
 
-        // 1. Forward immediately to Sendspin SourceRole (non-blocking, zero-copy to ring)
-        // Passing 0 stamps the buffer as ending now on Sendspin's synchronized clock.
-        sendspin_service_write_audio(pcm_buf, bytes_read, 0);
+        auto& st = app_state();
+        const uint32_t sr = st.sample_rate ? st.sample_rate : TARGET_SAMPLE_RATE;
+        const double chunk_us = static_cast<double>(frame_count) * 1'000'000.0 / static_cast<double>(sr);
+        const double wall_first_us = static_cast<double>(now_us) - chunk_us;
+
+        if (last_read_us > 0) {
+            const int64_t gap_us = now_us - last_read_us;
+            if (gap_us > stat_max_gap_us) stat_max_gap_us = gap_us;
+        }
+        last_read_us = now_us;
+
+        if (!clock_anchored) {
+            stream_clock_us = wall_first_us;
+            clock_anchored = true;
+            stat_last_err_us = 0.0;
+        } else {
+            const double err_us = wall_first_us - stream_clock_us;
+            stat_last_err_us = err_us;
+            if (std::fabs(err_us) > 150'000.0) {
+                // Genuine >150 ms USB capture stall -> re-anchor cleanly
+                stream_clock_us = wall_first_us;
+                ++stat_pll_resets;
+            } else {
+                // Gentle 0.4% PLL tracks crystal drift smoothly while rejecting OS/USB wakeup jitter
+                stream_clock_us += err_us * 0.004;
+            }
+        }
+
+        const int64_t capture_time_us = static_cast<int64_t>(std::llround(stream_clock_us));
+        stream_clock_us += chunk_us;
+
+        // 1. Forward immediately to Sendspin SourceRole with jitter-free sample-clock timestamp
+        sendspin_service_write_audio(pcm_buf, bytes_read, capture_time_us);
+
+        // Periodic 10-second streaming telemetry to pinpoint USB vs Wi-Fi vs MA issues cleanly
+        if (st.sendspin_streaming.load(std::memory_order_relaxed)) {
+            if (stat_window_start_us == 0) {
+                stat_window_start_us = now_us;
+                stat_frames = 0;
+                stat_max_gap_us = 0;
+                stat_pll_resets = 0;
+                stat_last_drops = st.dropped_writes.load(std::memory_order_relaxed);
+            }
+            stat_frames += frame_count;
+            const int64_t elapsed_us = now_us - stat_window_start_us;
+            if (elapsed_us >= 10'000'000LL) {
+                const uint32_t cur_drops = st.dropped_writes.load(std::memory_order_relaxed);
+                const uint32_t win_drops = cur_drops - stat_last_drops;
+                const double hz = static_cast<double>(stat_frames) * 1'000'000.0 / static_cast<double>(elapsed_us);
+                ESP_LOGI(TAG, "Stream stats (10s): usb=%.0f Hz, max_read_gap=%.1f ms, pll_err=%.1f ms, resets=%lu, drops=%lu",
+                         hz, static_cast<double>(stat_max_gap_us) / 1000.0, stat_last_err_us / 1000.0,
+                         static_cast<unsigned long>(stat_pll_resets), static_cast<unsigned long>(win_drops));
+                stat_window_start_us = now_us;
+                stat_frames = 0;
+                stat_max_gap_us = 0;
+                stat_pll_resets = 0;
+                stat_last_drops = cur_drops;
+            }
+        } else {
+            stat_window_start_us = 0;
+        }
 
         // 2. Meter RMS & Peak in dBFS for VU bar and line-sense hysteresis
         double sum_sq = 0.0;
@@ -401,7 +480,6 @@ static void usb_capture_task(void*) {
         const float rms_db = (rms > 1e-6) ? static_cast<float>(20.0 * std::log10(rms)) : -96.0f;
         const float peak_db = (peak > 1e-6) ? static_cast<float>(20.0 * std::log10(peak)) : -96.0f;
 
-        auto& st = app_state();
         st.rms_dbfs.store(rms_db, std::memory_order_relaxed);
         st.peak_dbfs.store(peak_db, std::memory_order_relaxed);
         st.usb_frames_rx.fetch_add(static_cast<uint32_t>(frame_count), std::memory_order_relaxed);
