@@ -583,7 +583,7 @@ static void lvgl_ui_task(void*) {
 
         lv_timer_handler();
         xSemaphoreGive(s_lv_mutex);
-        vTaskDelay(pdMS_TO_TICKS(33));
+        vTaskDelay(pdMS_TO_TICKS(50)); // 20 FPS keeps EQ silky while cutting SPI/PSRAM bus load by 35%
     }
 }
 

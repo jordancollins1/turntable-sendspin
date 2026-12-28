@@ -350,8 +350,8 @@ static void shazam_task(void*) {
 }
 
 void shazam_client_init() {
-    // Low priority on Core 0 so HTTP + JPEG decoding never preempts USB audio or Sendspin
-    xTaskCreatePinnedToCore(shazam_task, "shazam_cli", 8192, nullptr, 2, nullptr, 0);
+    // Lowest priority on Core 0 so HTTP + JPEG decoding never preempts USB audio or Sendspin
+    xTaskCreatePinnedToCore(shazam_task, "shazam_cli", 8192, nullptr, 1, nullptr, 0);
 }
 
 void shazam_client_trigger_now() {

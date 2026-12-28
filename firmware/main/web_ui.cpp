@@ -13,6 +13,7 @@
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -150,6 +151,7 @@ button.danger{background:#472222;color:#ffb4ae;border:1px solid #6b2f2f}
     <div class="btns">
       <button onclick="saveConfig(false)">Save Settings</button>
       <button class="sec" onclick="saveConfig(true)">Save &amp; Reboot</button>
+      <button class="sec" onclick="rebootNow()">Reboot Now</button>
       <button class="sec" onclick="clearPairings()">Unpair Sendspin</button>
       <button class="danger" onclick="factoryReset()">Factory Reset</button>
     </div>
@@ -164,8 +166,14 @@ button.danger{background:#472222;color:#ffb4ae;border:1px solid #6b2f2f}
   </section>
 
   <section class="card wide">
-    <h2>Live Wi-Fi Logs</h2>
-    <pre id="logs" style="margin:0;background:#0a0c0e;border:1px solid var(--line);border-radius:8px;padding:12px;max-height:260px;overflow:auto;font:12px/1.45 ui-monospace,monospace;color:#b8c0cc;white-space:pre-wrap">Loading logs...</pre>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap">
+      <h2 style="margin:0">Live Wi-Fi Logs</h2>
+      <div style="display:flex;align-items:center;gap:10px">
+        <label class="chk" style="margin:0"><input type="checkbox" id="auto-logs"> Auto-refresh (3s)</label>
+        <button class="sec" style="padding:6px 10px;font-size:12px" onclick="pollLogs()">Refresh Logs</button>
+      </div>
+    </div>
+    <pre id="logs" style="margin:0;background:#0a0c0e;border:1px solid var(--line);border-radius:8px;padding:12px;max-height:260px;overflow:auto;font:12px/1.45 ui-monospace,monospace;color:#b8c0cc;white-space:pre-wrap">Click "Refresh Logs" to view logs (off by default to save Wi-Fi bandwidth for FLAC).</pre>
   </section>
 </div>
 </div>
@@ -186,7 +194,9 @@ async function loadConfig(){
   $('hdr-name').textContent=c.device_name||'Turntable';
 }
 
+let pollingPaused=false;
 async function pollStatus(){
+  if(pollingPaused)return;
   try{
     const r=await fetch('/api/status');const s=await r.json();
     $('hdr-status').textContent=s.ap_mode?('Setup AP: '+s.ap_ssid):(s.wifi_connected?s.ip_addr:'Wi-Fi connecting');
@@ -232,9 +242,29 @@ async function saveConfig(reboot){
     ha_token:$('ha_token').value,
     reboot:reboot
   };
-  const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-  const d=await r.json();
-  toast(d.ok?(reboot?'Saved! Rebooting...':'Settings saved!'):'Save failed');
+  try{
+    toast(reboot?'Saving & rebooting...':'Saving...');
+    const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const d=await r.json();
+    if(d.ok&&(reboot||d.rebooting)){
+      pollingPaused=true;
+      $('logs').textContent='Rebooting ESP32-S3... reloading page in 6 seconds.';
+      toast('Saved! Rebooting ESP32...');
+      setTimeout(()=>location.reload(),6500);
+    }else{
+      toast(d.ok?'Settings saved!':'Save failed');
+    }
+  }catch(e){toast('Save error: '+e.message);}
+}
+
+async function rebootNow(){
+  try{
+    pollingPaused=true;
+    await fetch('/api/reboot',{method:'POST'});
+    $('logs').textContent='Rebooting ESP32-S3... reloading page in 6 seconds.';
+    toast('Rebooting ESP32...');
+    setTimeout(()=>location.reload(),6500);
+  }catch(e){pollingPaused=false;toast('Reboot failed');}
 }
 
 async function openPairing(){await fetch('/api/pairing/open',{method:'POST'});toast('Pairing window open for 5 minutes')}
@@ -251,20 +281,41 @@ async function uploadOta(){
   toast($('ota-status').textContent);
 }
 
-loadConfig();pollStatus();setInterval(pollStatus,1200);
-async function pollLogs(){try{const t=await(await fetch('/api/logs')).text();const el=$('logs');const atBot=el.scrollTop+el.clientHeight>=el.scrollHeight-20;el.textContent=t||'No logs yet.';if(atBot)el.scrollTop=el.scrollHeight;}catch(e){}}
-pollLogs();setInterval(pollLogs,2500);
+loadConfig();pollStatus();setInterval(pollStatus,2500);
+async function pollLogs(){if(pollingPaused)return;try{const t=await(await fetch('/api/logs')).text();const el=$('logs');const atBot=el.scrollTop+el.clientHeight>=el.scrollHeight-20;el.textContent=t||'No logs yet.';if(atBot)el.scrollTop=el.scrollHeight;}catch(e){}}
+setInterval(()=>{if($('auto-logs').checked)pollLogs();},3000);
 </script>
 </body>
 </html>)HTML";
 
-static void delayed_reboot_task(void*) {
-    vTaskDelay(pdMS_TO_TICKS(600));
+static esp_timer_handle_t s_reboot_timer = nullptr;
+
+static void reboot_timer_cb(void*) {
+    ESP_LOGW(TAG, "Executing scheduled reboot...");
     esp_restart();
 }
 
 static void schedule_reboot() {
-    xTaskCreate(delayed_reboot_task, "reboot", 2048, nullptr, 3, nullptr);
+    if (!s_reboot_timer) {
+        esp_timer_create_args_t args{};
+        args.callback = reboot_timer_cb;
+        args.name = "web_reboot";
+        esp_timer_create(&args, &s_reboot_timer);
+    }
+    if (s_reboot_timer) {
+        esp_timer_stop(s_reboot_timer);
+        esp_timer_start_once(s_reboot_timer, 600'000ULL);
+    } else {
+        esp_restart();
+    }
+}
+
+static esp_err_t handle_reboot(httpd_req_t* req) {
+    JsonDocument doc;
+    doc["ok"] = true;
+    esp_err_t res = send_json(req, doc);
+    schedule_reboot();
+    return res;
 }
 
 static std::string read_req_body(httpd_req_t* req, size_t max_len = 8192) {
@@ -550,7 +601,10 @@ void web_ui_init() {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = 80;
     cfg.ctrl_port = ESP_HTTPD_DEF_CTRL_PORT; // Sendspin uses DEF_CTRL_PORT + 1
-    cfg.max_uri_handlers = 16;
+    cfg.max_uri_handlers = 18;
+    cfg.max_open_sockets = 8;
+    cfg.task_priority = 2; // Keep Web UI below Sendspin audio (4-6) and USB Host (7-10)
+    cfg.core_id = 0;
     cfg.stack_size = 8192;
     cfg.lru_purge_enable = true;
 
@@ -580,6 +634,7 @@ void web_ui_init() {
     reg("/api/recognize", HTTP_POST, handle_recognize);
     reg("/api/metadata", HTTP_POST, handle_metadata);
     reg("/api/factory-reset", HTTP_POST, handle_factory_reset);
+    reg("/api/reboot", HTTP_POST, handle_reboot);
     reg("/api/ota", HTTP_POST, handle_ota);
 
     httpd_register_err_handler(s_httpd, HTTPD_404_NOT_FOUND, handle_404);
