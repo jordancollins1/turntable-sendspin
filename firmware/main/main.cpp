@@ -67,9 +67,9 @@ extern "C" void app_main(void) {
     app_state_init();
     app_config_init();
 
-    // 1. Start USB Host FIRST in a completely quiet system (before SPI DMA & Wi-Fi)
+    // 1. Start USB Host FIRST on Core 1 before SPI DMA & Wi-Fi spin up
     usb_audio_init();
-    vTaskDelay(pdMS_TO_TICKS(1800));
+    vTaskDelay(pdMS_TO_TICKS(250));
 
     // 2. Bring up the 1.9" ST7789 display immediately so status / AP / PIN shows right away
     display_st7789_init();

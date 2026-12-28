@@ -95,13 +95,6 @@ static void log_usb_hprt_state(const char* prefix) {
 static void usb_host_lib_task(void*) {
     AppConfig cfg = app_config_get();
 
-    // Enable verbose USB Host stack logging for live Wi-Fi /api/logs diagnostics
-    esp_log_level_set("HUB", ESP_LOG_DEBUG);
-    esp_log_level_set("HCD DWC", ESP_LOG_DEBUG);
-    esp_log_level_set("USBH", ESP_LOG_DEBUG);
-    esp_log_level_set("ENUM", ESP_LOG_VERBOSE);
-    esp_log_level_set("uac-host", ESP_LOG_DEBUG);
-
     // Detach USB-Serial-JTAG controller completely from the internal PHY pads before Host init
     USB_SERIAL_JTAG.conf0.usb_pad_enable = 0;
 
@@ -197,11 +190,11 @@ static void uac_manager_task(void*) {
             uac_host_device_config_t dev_cfg{};
             dev_cfg.addr = evt.addr;
             dev_cfg.iface_num = evt.iface_num;
-            dev_cfg.buffer_size = CHUNK_BYTES * 8;      // 160 ms PSRAM ring inside UAC driver
+            dev_cfg.buffer_size = CHUNK_BYTES * 8;      // 160 ms internal SRAM ring inside UAC driver
             dev_cfg.buffer_threshold = CHUNK_BYTES;     // Wake every 20 ms
             dev_cfg.callback = uac_device_cb;
             dev_cfg.callback_arg = nullptr;
-            dev_cfg.buffer_heap_caps = MALLOC_CAP_SPIRAM;
+            dev_cfg.buffer_heap_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
 
             uac_host_device_handle_t handle = nullptr;
             esp_err_t err = uac_host_device_open(&dev_cfg, &handle);
@@ -273,10 +266,7 @@ static void uac_manager_task(void*) {
                 continue;
             }
 
-            // Try to unmute / set unity capture gain if the preamp exposes a feature unit
-            uac_host_device_set_mute(handle, false);
-            uac_host_device_set_volume(handle, 100);
-
+            // Note: ART USB Phono Plus (PCM2902C) controls capture gain via its physical front knob.
             xSemaphoreTake(s_rx_handle_lock, portMAX_DELAY);
             s_rx_handle = handle;
             s_rx_ready = true;
