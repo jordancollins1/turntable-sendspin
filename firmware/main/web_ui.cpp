@@ -310,14 +310,6 @@ static void schedule_reboot() {
     }
 }
 
-static esp_err_t handle_reboot(httpd_req_t* req) {
-    JsonDocument doc;
-    doc["ok"] = true;
-    esp_err_t res = send_json(req, doc);
-    schedule_reboot();
-    return res;
-}
-
 static std::string read_req_body(httpd_req_t* req, size_t max_len = 8192) {
     size_t len = std::min<size_t>(req->content_len, max_len);
     std::string body(len, '\0');
@@ -499,6 +491,14 @@ static esp_err_t handle_pairing_open(httpd_req_t* req) {
 
 static esp_err_t handle_pairing_clear(httpd_req_t* req) {
     sendspin_service_clear_pairings();
+    JsonDocument doc;
+    doc["ok"] = true;
+    esp_err_t res = send_json(req, doc);
+    schedule_reboot();
+    return res;
+}
+
+static esp_err_t handle_reboot(httpd_req_t* req) {
     JsonDocument doc;
     doc["ok"] = true;
     esp_err_t res = send_json(req, doc);
