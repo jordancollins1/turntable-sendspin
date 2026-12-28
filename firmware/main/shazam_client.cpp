@@ -14,6 +14,7 @@
 #include "freertos/task.h"
 #include "jpeg_decoder.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <string>
@@ -168,6 +169,22 @@ static bool fetch_and_decode_art(const std::string& art_url) {
     return true;
 }
 
+static void clear_remote_metadata(const AppConfig& cfg) {
+    if (cfg.shazam_url.empty() || !wifi_portal_is_connected()) return;
+    std::string url = trim_slash(cfg.shazam_url) + "/api/metadata";
+    esp_http_client_config_t hcfg{};
+    hcfg.url = url.c_str();
+    hcfg.method = HTTP_METHOD_DELETE;
+    hcfg.timeout_ms = 4000;
+    esp_http_client_handle_t cli = esp_http_client_init(&hcfg);
+    if (!cli) return;
+    esp_err_t err = esp_http_client_perform(cli);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "Cleared Unraid/HA now-playing metadata (HTTP %d)", esp_http_client_get_status_code(cli));
+    }
+    esp_http_client_cleanup(cli);
+}
+
 static void run_recognition(const AppConfig& cfg) {
     if (cfg.shazam_url.empty() || !wifi_portal_is_connected()) {
         return;
@@ -175,9 +192,9 @@ static void run_recognition(const AppConfig& cfg) {
 
     auto& st = app_state();
     std::vector<uint8_t> wav;
-    if (!usb_audio_snapshot_shazam_wav(wav, 8)) {
+    if (!usb_audio_snapshot_shazam_wav(wav, 6)) {
         xSemaphoreTake(st.lock, portMAX_DELAY);
-        st.last_shazam_status = "Waiting for 8s of audio...";
+        st.last_shazam_status = "Waiting for 6s of audio...";
         xSemaphoreGive(st.lock);
         return;
     }
@@ -188,14 +205,11 @@ static void run_recognition(const AppConfig& cfg) {
 
     std::vector<uint8_t> resp_body;
     resp_body.reserve(2048);
-    HttpBuf hb{&resp_body, 16 * 1024};
 
     esp_http_client_config_t hcfg{};
     hcfg.url = url.c_str();
     hcfg.method = HTTP_METHOD_POST;
     hcfg.timeout_ms = 25000;
-    hcfg.event_handler = http_collect_cb;
-    hcfg.user_data = &hb;
     esp_http_client_handle_t cli = esp_http_client_init(&hcfg);
     if (!cli) {
         st.recognizing.store(false);
@@ -203,11 +217,37 @@ static void run_recognition(const AppConfig& cfg) {
     }
 
     esp_http_client_set_header(cli, "Content-Type", "audio/wav");
-    esp_http_client_set_post_field(cli, reinterpret_cast<const char*>(wav.data()), static_cast<int>(wav.size()));
+    ESP_LOGI(TAG, "Streaming %u KB WAV clip gently to %s", static_cast<unsigned>(wav.size() / 1024), url.c_str());
 
-    ESP_LOGI(TAG, "Posting %u KB WAV clip to %s", static_cast<unsigned>(wav.size() / 1024), url.c_str());
-    esp_err_t err = esp_http_client_perform(cli);
-    int status = (err == ESP_OK) ? esp_http_client_get_status_code(cli) : -1;
+    // Pace upload in 4 KB chunks so Shazam never saturates the Wi-Fi TX queue during live FLAC streaming
+    esp_err_t err = esp_http_client_open(cli, static_cast<int>(wav.size()));
+    int status = -1;
+    if (err == ESP_OK) {
+        size_t sent = 0;
+        constexpr size_t CHUNK = 4096;
+        while (sent < wav.size()) {
+            size_t n = std::min(CHUNK, wav.size() - sent);
+            int w = esp_http_client_write(cli, reinterpret_cast<const char*>(wav.data() + sent), static_cast<int>(n));
+            if (w <= 0) {
+                err = ESP_FAIL;
+                break;
+            }
+            sent += static_cast<size_t>(w);
+            vTaskDelay(pdMS_TO_TICKS(15));
+        }
+        if (err == ESP_OK) {
+            esp_http_client_fetch_headers(cli);
+            status = esp_http_client_get_status_code(cli);
+            char rbuf[512];
+            int rlen = 0;
+            while ((rlen = esp_http_client_read(cli, rbuf, sizeof(rbuf))) > 0) {
+                if (resp_body.size() + static_cast<size_t>(rlen) <= 16 * 1024) {
+                    resp_body.insert(resp_body.end(), rbuf, rbuf + rlen);
+                }
+            }
+        }
+    }
+    esp_http_client_close(cli);
     esp_http_client_cleanup(cli);
     // Free WAV buffer before downloading JPEG
     wav.clear();
@@ -305,6 +345,7 @@ static void shazam_task(void*) {
                 st.track.art_version++;
                 xSemaphoreGive(st.lock);
                 s_last_art_url.clear();
+                clear_remote_metadata(cfg);
             }
         }
 

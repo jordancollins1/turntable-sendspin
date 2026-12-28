@@ -213,12 +213,13 @@ static void sendspin_task(void*) {
     s_cfg.sample_rate = 48000;
     s_cfg.channels = 2;
     s_cfg.bit_depth = 16;
-    s_cfg.chunk_duration_ms = 40;      // 25 chunks/sec halves Noise/WS framing overhead (valid for PCM/FLAC/Opus)
-    s_cfg.capture_buffer_ms = 800;     // Generous Wi-Fi jitter cushion without audio drops
-    s_cfg.opus_bitrate = 192000;       // Transparent music quality when Opus is selected
+    s_cfg.chunk_duration_ms = 60;      // 16.7 chunks/sec cuts Noise/WS/httpd_queue_work overhead 3x (valid for PCM/FLAC/Opus)
+    s_cfg.capture_buffer_ms = 1200;    // 1.2s PSRAM jitter cushion rides out Wi-Fi retries without drops
+    s_cfg.opus_bitrate = 128000;       // Transparent music quality with low ESP32-S3 CPU budget
+    s_cfg.opus_complexity = 1;         // Fast real-time CELT encode on ESP32-S3
     s_cfg.line_sense = true;           // Required by published sendspin-cpp so set_signal() triggers MA auto-play!
     s_cfg.buffer_location = MemoryLocation::PREFER_EXTERNAL;
-    s_cfg.psram_stack = true;          // Keep large encoder stack in 8 MB Octal PSRAM (saves internal DRAM)
+    s_cfg.psram_stack = false;         // Tiny (~5.5 KB) internal SRAM stack speeds up FLAC/Opus encoding cleanly
     s_cfg.priority = 3;                // Below protocol/httpd TX (5) so outbound packets never starve
 
     auto& source = s_client->add_source(std::move(s_cfg));
