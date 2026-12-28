@@ -191,8 +191,8 @@ static void wifi_event_handler(void*, esp_event_base_t base, int32_t id, void* d
         st.ip_addr = ip_buf;
         xSemaphoreGive(st.lock);
 
-        // Keep Wi-Fi responsive for real-time audio
-        esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+        // Keep Wi-Fi fully awake for real-time Sendspin audio & zero USB IRQ jitter
+        esp_wifi_set_ps(WIFI_PS_NONE);
 
         auto cfg = app_config_get();
         wifi_portal_update_mdns(cfg.mdns_host, cfg.device_name, cfg.sendspin_port);

@@ -13,6 +13,7 @@
 #include "freertos/task.h"
 #include "hal/usb_wrap_ll.h"
 #include "soc/soc.h"
+#include "soc/usb_serial_jtag_struct.h"
 #include "usb/uac_host.h"
 #include "usb/usb_host.h"
 
@@ -101,8 +102,11 @@ static void usb_host_lib_task(void*) {
     esp_log_level_set("ENUM", ESP_LOG_VERBOSE);
     esp_log_level_set("uac-host", ESP_LOG_DEBUG);
 
+    // Detach USB-Serial-JTAG controller completely from the internal PHY pads before Host init
+    USB_SERIAL_JTAG.conf0.usb_pad_enable = 0;
+
     usb_host_config_t host_cfg{};
-    host_cfg.intr_flags = ESP_INTR_FLAG_LEVEL1;
+    host_cfg.intr_flags = ESP_INTR_FLAG_LEVEL2;
 
     if (cfg.usb_swap_dp_dm) {
         usb_phy_config_t phy_cfg{};
@@ -119,10 +123,17 @@ static void usb_host_lib_task(void*) {
     }
 
     ESP_ERROR_CHECK(usb_host_install(&host_cfg));
-    ESP_LOGI(TAG, "USB Host library installed (swap_dp_dm=%s -> D-=%s, D+=%s)",
+    ESP_LOGI(TAG, "USB Host installed on core %d (swap=%s -> D-=%s, D+=%s)",
+             xPortGetCoreID(),
              cfg.usb_swap_dp_dm ? "ON" : "OFF",
              cfg.usb_swap_dp_dm ? "GPIO20" : "GPIO19",
              cfg.usb_swap_dp_dm ? "GPIO19" : "GPIO20");
+    ESP_LOGI(TAG, "USB regs: WRAP=0x%08lx RTC=0x%08lx USJ=0x%08lx GUSBCFG=0x%08lx HCFG=0x%08lx",
+             static_cast<unsigned long>(USB_WRAP.otg_conf.val),
+             static_cast<unsigned long>(RTCCNTL.usb_conf.val),
+             static_cast<unsigned long>(USB_SERIAL_JTAG.conf0.val),
+             static_cast<unsigned long>(REG_READ(0x6008000C)),
+             static_cast<unsigned long>(REG_READ(0x60080400)));
     log_usb_hprt_state("USB init");
 
     while (true) {
@@ -151,7 +162,7 @@ static void uac_manager_task(void*) {
     uac_cfg.create_background_task = true;
     uac_cfg.task_priority = 6;
     uac_cfg.stack_size = 4096;
-    uac_cfg.core_id = 0;
+    uac_cfg.core_id = 1;
     uac_cfg.callback = uac_driver_cb;
     uac_cfg.callback_arg = nullptr;
     ESP_ERROR_CHECK(uac_host_install(&uac_cfg));
@@ -439,9 +450,9 @@ void usb_audio_init() {
         ESP_LOGW(TAG, "Could not allocate PSRAM Shazam ring buffer");
     }
 
-    // Core 0: USB Host + UAC manager; Core 1: real-time audio read & metering
-    xTaskCreatePinnedToCore(usb_host_lib_task, "usb_host", 4096, nullptr, 6, nullptr, 0);
-    xTaskCreatePinnedToCore(uac_manager_task, "uac_mgr", 4096, nullptr, 5, nullptr, 0);
+    // Core 1: USB Host + UAC manager + capture (completely off Core 0 Wi-Fi IRQ)
+    xTaskCreatePinnedToCore(usb_host_lib_task, "usb_host", 4096, nullptr, 10, nullptr, 1);
+    xTaskCreatePinnedToCore(uac_manager_task, "uac_mgr", 4096, nullptr, 5, nullptr, 1);
     xTaskCreatePinnedToCore(usb_capture_task, "usb_cap", 4096, nullptr, 7, nullptr, 1);
 }
 

@@ -67,20 +67,21 @@ extern "C" void app_main(void) {
     app_state_init();
     app_config_init();
 
-    // 1. Bring up the 1.9" ST7789 display immediately so status / AP / PIN shows right away
+    // 1. Start USB Host FIRST in a completely quiet system (before SPI DMA & Wi-Fi)
+    usb_audio_init();
+    vTaskDelay(pdMS_TO_TICKS(1800));
+
+    // 2. Bring up the 1.9" ST7789 display immediately so status / AP / PIN shows right away
     display_st7789_init();
 
-    // 2. Wi-Fi STA (or captive portal SoftAP "Turntable-Setup" if unconfigured)
+    // 3. Wi-Fi STA (or captive portal SoftAP "Turntable-Setup" if unconfigured)
     wifi_portal_init();
 
-    // 3. Port 80 Web UI + Captive Portal + OTA uploader
+    // 4. Port 80 Web UI + Captive Portal + OTA uploader
     web_ui_init();
 
-    // 4. Direct Sendspin source@v1 server on :8928 (mDNS + Noise KKpsk2 + line_sense)
+    // 5. Direct Sendspin source@v1 server on :8928 (mDNS + Noise KKpsk2 + line_sense)
     sendspin_service_init();
-
-    // 5. USB Host UAC 1.0 capture for ART USB Phono Plus (GPIO19 D-, GPIO20 D+)
-    usb_audio_init();
 
     // 6. Optional Unraid Shazam clip client + album art fetcher + HA trigger
     shazam_client_init();
