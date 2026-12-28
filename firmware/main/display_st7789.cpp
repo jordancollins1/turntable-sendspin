@@ -15,6 +15,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 #include "lvgl.h"
 
 #include <algorithm>
@@ -35,7 +36,7 @@ static constexpr gpio_num_t PIN_BL   = GPIO_NUM_9;
 // 1.9" ST7789V2 panel in landscape (320 x 170)
 static constexpr int LCD_W = 320;
 static constexpr int LCD_H = 170;
-static constexpr int LV_BUF_LINES = 20;
+static constexpr int LV_BUF_LINES = 12; // Single 7.6 KB DMA strip frees +18 KB internal DRAM for Wi-Fi/LWIP!
 static constexpr int ART_CARD_SZ = 144; // Fits cleanly with 13px top/bottom breathing room!
 static constexpr int EQ_BARS = 10;
 
@@ -674,8 +675,8 @@ void display_st7789_init() {
 
     const size_t draw_buf_bytes = LCD_W * LV_BUF_LINES * 2;
     void* draw_buf1 = heap_caps_malloc(draw_buf_bytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-    void* draw_buf2 = heap_caps_malloc(draw_buf_bytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-    lv_display_set_buffers(s_disp, draw_buf1, draw_buf2, draw_buf_bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
+    // Flush waits synchronously on SPI DMA completion, so a single buffer is identical & saves +18 KB internal DRAM
+    lv_display_set_buffers(s_disp, draw_buf1, nullptr, draw_buf_bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
     lv_display_set_flush_cb(s_disp, lv_disp_flush_cb);
 
     esp_timer_create_args_t tick_args{};
@@ -688,5 +689,9 @@ void display_st7789_init() {
     build_material_you_ui();
 
     ESP_LOGI(TAG, "1.9\" ST7789 Material You LVGL 9 UI initialized (320x170, gap=%d,%d)", cfg.gap_x, cfg.gap_y);
-    xTaskCreatePinnedToCore(lvgl_ui_task, "lvgl_ui", 6144, nullptr, 2, nullptr, 1);
+    // Stack in Octal PSRAM (lvgl_ui never writes flash/NVS) frees +6 KB internal DRAM
+    if (xTaskCreatePinnedToCoreWithCaps(
+            lvgl_ui_task, "lvgl_ui", 6144, nullptr, 2, nullptr, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        xTaskCreatePinnedToCore(lvgl_ui_task, "lvgl_ui", 6144, nullptr, 2, nullptr, 1);
+    }
 }

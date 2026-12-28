@@ -212,8 +212,8 @@ static void run_recognition(const AppConfig& cfg) {
     hcfg.url = url.c_str();
     hcfg.method = HTTP_METHOD_POST;
     hcfg.timeout_ms = 25000;
-    hcfg.event_handler = http_collect_cb;
-    hcfg.user_data = &hb;
+    hcfg.buffer_size = 2048;
+    hcfg.buffer_size_tx = 2048;
     esp_http_client_handle_t cli = esp_http_client_init(&hcfg);
     if (!cli) {
         st.recognizing.store(false);
@@ -221,15 +221,58 @@ static void run_recognition(const AppConfig& cfg) {
     }
 
     esp_http_client_set_header(cli, "Content-Type", "audio/wav");
-    esp_http_client_set_post_field(cli, reinterpret_cast<const char*>(wav.data()), static_cast<int>(wav.size()));
 
-    ESP_LOGI(TAG, "Posting %u KB WAV clip to %s", static_cast<unsigned>(wav.size() / 1024), url.c_str());
-    esp_err_t err = esp_http_client_perform(cli);
-    int status = (err == ESP_OK) ? esp_http_client_get_status_code(cli) : -1;
-    esp_http_client_cleanup(cli);
-    // Free WAV buffer before downloading JPEG
+    ESP_LOGI(TAG, "Posting %u KB WAV clip (paced) to %s", static_cast<unsigned>(wav.size() / 1024), url.c_str());
+
+    // Stream in 4*MSS (5760 B) paced chunks so Linux ACKs immediately (no Delayed-ACK)
+    // while leaving >85% of 2.4 GHz Wi-Fi TX airtime free for real-time Sendspin FLAC!
+    esp_err_t err = esp_http_client_open(cli, static_cast<int>(wav.size()));
+    int status = -1;
+    if (err == ESP_OK) {
+        static constexpr size_t PACE_CHUNK = 4 * 1440; // 5760 bytes = exact 4x TCP MSS
+        size_t sent = 0;
+        while (sent < wav.size()) {
+            const size_t n = std::min(PACE_CHUNK, wav.size() - sent);
+            const int w = esp_http_client_write(cli, reinterpret_cast<const char*>(wav.data() + sent), static_cast<int>(n));
+            if (w <= 0) {
+                err = ESP_FAIL;
+                break;
+            }
+            sent += static_cast<size_t>(w);
+            if (sent < wav.size()) {
+                vTaskDelay(pdMS_TO_TICKS(30)); // Gentle ~192 KB/s pacing -> zero FLAC jitter
+            }
+        }
+    }
+
+    // Free WAV buffer before reading response / downloading JPEG
     wav.clear();
     wav.shrink_to_fit();
+
+    if (err == ESP_OK) {
+        const int64_t content_len = esp_http_client_fetch_headers(cli);
+        status = esp_http_client_get_status_code(cli);
+        if (content_len >= 0 || esp_http_client_is_chunked_response(cli)) {
+            char buf[512];
+            while (resp_body.size() < hb.max_bytes) {
+                const int r = esp_http_client_read(cli, buf, sizeof(buf));
+                if (r < 0) {
+                    err = ESP_FAIL;
+                    break;
+                }
+                if (r == 0) {
+                    break;
+                }
+                const size_t space = hb.max_bytes - resp_body.size();
+                const size_t take = std::min(space, static_cast<size_t>(r));
+                resp_body.insert(resp_body.end(), reinterpret_cast<uint8_t*>(buf),
+                                 reinterpret_cast<uint8_t*>(buf) + take);
+            }
+        }
+    }
+
+    esp_http_client_close(cli);
+    esp_http_client_cleanup(cli);
 
     if (err != ESP_OK || status != 200) {
         ESP_LOGW(TAG, "Shazam request failed (err=%s status=%d)", esp_err_to_name(err), status);

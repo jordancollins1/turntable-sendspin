@@ -16,9 +16,9 @@ struct AppConfig {
     std::string sendspin_server_url;     // Optional manual ws://HA_IP:8928/sendspin; empty = mDNS discovery
 
     // Audio detection (needle drop / silence) & USB Host PHY
-    float threshold_dbfs = -45.0f;       // Signal present threshold in dBFS
-    uint32_t present_hold_ms = 600;      // Audio must stay above threshold this long to trigger
-    uint32_t absent_hold_ms = 15000;     // Silence duration before marking idle
+    float threshold_dbfs = -35.0f;       // Signal present threshold in dBFS (above ART preamp -46 dBFS noise floor)
+    uint32_t present_hold_ms = 1500;     // Audio must stay above threshold this long to trigger
+    uint32_t absent_hold_ms = 8000;      // Silence duration before marking idle (snappy screen clear, still rides track gaps)
     bool usb_swap_dp_dm = false;         // Optional hardware USB_WRAP D+/D- swap (OFF = native GPIO19=D-, GPIO20=D+)
 
     // Unraid Shazam companion (optional — audio NEVER goes through Unraid)

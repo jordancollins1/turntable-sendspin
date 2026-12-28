@@ -213,8 +213,8 @@ static void sendspin_task(void*) {
     s_cfg.sample_rate = 48000;
     s_cfg.channels = 2;
     s_cfg.bit_depth = 16;
-    // 30 ms for FLAC/PCM (smooth ~2.5 KB FLAC frames, 33% less WS/Noise overhead); 20 ms for Opus (Opus requires 5/10/20/40/60)
-    s_cfg.chunk_duration_ms = (s_cfg.codec == SendspinCodecFormat::OPUS) ? 20 : 30;
+    // 20 ms matches USB capture cadence & MA Sendspin source bridge's native 20 ms pacing
+    s_cfg.chunk_duration_ms = 20;
     s_cfg.capture_buffer_ms = 2000;    // 2.0s PSRAM jitter cushion rides out 2.4 GHz Wi-Fi interference bursts cleanly
     s_cfg.opus_bitrate = 128000;       // Transparent music quality with low ESP32-S3 CPU budget
     s_cfg.opus_complexity = 1;         // Fast real-time CELT encode on ESP32-S3

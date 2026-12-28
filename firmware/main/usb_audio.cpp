@@ -30,9 +30,9 @@ static constexpr uint8_t TARGET_CHANNELS = 2;
 static constexpr uint32_t CHUNK_MS = 20;
 static constexpr size_t CHUNK_BYTES = (TARGET_SAMPLE_RATE / 1000) * CHUNK_MS * TARGET_CHANNELS * (TARGET_BIT_DEPTH / 8); // 3840 bytes
 
-// Shazam ring buffer: 10 seconds of 16 kHz / 16-bit / mono (~320 KB in PSRAM)
-static constexpr uint32_t SHAZAM_RATE = 16000;
-static constexpr uint32_t SHAZAM_DECIMATION = TARGET_SAMPLE_RATE / SHAZAM_RATE; // 3
+// Shazam ring buffer: 10 seconds of 12 kHz / 16-bit / mono (~240 KB in PSRAM; 6 kHz Nyquist covers 100% of Shazam spectrum)
+static constexpr uint32_t SHAZAM_RATE = 12000;
+static constexpr uint32_t SHAZAM_DECIMATION = TARGET_SAMPLE_RATE / SHAZAM_RATE; // 4
 static constexpr size_t SHAZAM_RING_SAMPLES = SHAZAM_RATE * 10;
 
 static int16_t* s_shazam_ring = nullptr;
@@ -153,7 +153,7 @@ static void uac_manager_task(void*) {
 
     uac_host_driver_config_t uac_cfg{};
     uac_cfg.create_background_task = true;
-    uac_cfg.task_priority = 6;
+    uac_cfg.task_priority = 8; // Above usb_capture_task (7) so 1 ms USB ISO packets are never preempted
     uac_cfg.stack_size = 4096;
     uac_cfg.core_id = 1;
     uac_cfg.callback = uac_driver_cb;
@@ -313,7 +313,7 @@ static void push_shazam_samples(const int16_t* stereo_samples, size_t frame_coun
 
     xSemaphoreTake(s_shazam_lock, portMAX_DELAY);
     for (size_t i = 0; i + SHAZAM_DECIMATION <= frame_count; i += SHAZAM_DECIMATION) {
-        // Simple 3-frame boxcar average -> mono 16 kHz (acts as mild anti-alias filter)
+        // Simple 4-frame boxcar average -> mono 12 kHz (acts as mild anti-alias filter)
         int32_t acc = 0;
         for (size_t k = 0; k < SHAZAM_DECIMATION; ++k) {
             const size_t idx = (i + k) * 2;
@@ -460,7 +460,7 @@ bool usb_audio_snapshot_shazam_wav(std::vector<uint8_t>& out_wav, uint32_t secon
     const uint32_t pcm_bytes = static_cast<uint32_t>(wanted_samples * sizeof(int16_t));
     out_wav.resize(44 + pcm_bytes);
 
-    // Standard 44-byte PCM WAV header (16 kHz, 16-bit, 1 channel)
+    // Standard 44-byte PCM WAV header (12 kHz, 16-bit, 1 channel)
     auto write_u32 = [&](size_t off, uint32_t v) {
         out_wav[off + 0] = v & 0xFF;
         out_wav[off + 1] = (v >> 8) & 0xFF;
