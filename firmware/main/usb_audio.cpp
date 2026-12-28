@@ -12,6 +12,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "hal/usb_wrap_ll.h"
+#include "soc/soc.h"
 #include "usb/uac_host.h"
 #include "usb/usb_host.h"
 
@@ -75,29 +76,53 @@ static void uac_device_cb(uac_host_device_handle_t handle, const uac_host_device
 }
 
 static usb_phy_handle_t s_phy_hdl = nullptr;
+static constexpr uint32_t USB_DWC_HPRT_ADDR = 0x60080440;
+
+static void log_usb_hprt_state(const char* prefix) {
+    uint32_t hprt = REG_READ(USB_DWC_HPRT_ADDR);
+    unsigned conn = (hprt >> 0) & 1U;
+    unsigned ena  = (hprt >> 2) & 1U;
+    unsigned rst  = (hprt >> 8) & 1U;
+    unsigned dp   = (hprt >> 10) & 1U;
+    unsigned dm   = (hprt >> 11) & 1U;
+    unsigned pwr  = (hprt >> 12) & 1U;
+    unsigned spd  = (hprt >> 17) & 3U; // 1=FS, 2=LS
+    ESP_LOGI(TAG, "%s HPRT=0x%08lx (conn=%u ena=%u rst=%u D+=%u D-=%u pwr=%u spd=%u)",
+             prefix, static_cast<unsigned long>(hprt), conn, ena, rst, dp, dm, pwr, spd);
+}
 
 static void usb_host_lib_task(void*) {
     AppConfig cfg = app_config_get();
 
-    // Configure internal USB-OTG FSLS PHY ourselves so we can engage the ESP32-S3's
-    // hardware USB_WRAP D+/D- swap mux before the Host stack starts detecting devices.
-    usb_phy_config_t phy_cfg{};
-    phy_cfg.controller = USB_PHY_CTRL_OTG;
-    phy_cfg.target = USB_PHY_TARGET_INT;
-    phy_cfg.otg_mode = USB_OTG_MODE_HOST;
-    phy_cfg.otg_speed = USB_PHY_SPEED_UNDEFINED;
-    ESP_ERROR_CHECK(usb_new_phy(&phy_cfg, &s_phy_hdl));
-
-    usb_wrap_ll_phy_enable_pin_exchg(&USB_WRAP, cfg.usb_swap_dp_dm);
+    // Enable verbose USB Host stack logging for live Wi-Fi /api/logs diagnostics
+    esp_log_level_set("HUB", ESP_LOG_DEBUG);
+    esp_log_level_set("HCD DWC", ESP_LOG_DEBUG);
+    esp_log_level_set("USBH", ESP_LOG_DEBUG);
+    esp_log_level_set("uac-host", ESP_LOG_DEBUG);
 
     usb_host_config_t host_cfg{};
-    host_cfg.skip_phy_setup = true;
     host_cfg.intr_flags = ESP_INTR_FLAG_LEVEL1;
+
+    if (cfg.usb_swap_dp_dm) {
+        usb_phy_config_t phy_cfg{};
+        phy_cfg.controller = USB_PHY_CTRL_OTG;
+        phy_cfg.target = USB_PHY_TARGET_INT;
+        phy_cfg.otg_mode = USB_OTG_MODE_HOST;
+        phy_cfg.otg_speed = USB_PHY_SPEED_UNDEFINED;
+        ESP_ERROR_CHECK(usb_new_phy(&phy_cfg, &s_phy_hdl));
+        usb_wrap_ll_phy_enable_pin_exchg(&USB_WRAP, true);
+        host_cfg.skip_phy_setup = true;
+    } else {
+        // 100% stock ESP-IDF internal PHY setup (D- = GPIO19, D+ = GPIO20)
+        host_cfg.skip_phy_setup = false;
+    }
+
     ESP_ERROR_CHECK(usb_host_install(&host_cfg));
     ESP_LOGI(TAG, "USB Host library installed (swap_dp_dm=%s -> D-=%s, D+=%s)",
              cfg.usb_swap_dp_dm ? "ON" : "OFF",
              cfg.usb_swap_dp_dm ? "GPIO20" : "GPIO19",
              cfg.usb_swap_dp_dm ? "GPIO19" : "GPIO20");
+    log_usb_hprt_state("USB init");
 
     while (true) {
         uint32_t event_flags = 0;
@@ -292,11 +317,21 @@ static void usb_capture_task(void*) {
 
     uint64_t contrary_frames = 0;
     uint32_t cfg_reload_counter = 0;
+    uint32_t last_hprt_masked = 0xFFFFFFFF;
+    uint32_t hprt_poll_div = 0;
     AppConfig cfg = app_config_get();
 
     while (true) {
         if (!s_rx_ready) {
             contrary_frames = 0;
+            if (++hprt_poll_div >= 20) { // Check every ~1 s while waiting for preamp
+                hprt_poll_div = 0;
+                uint32_t cur = REG_READ(USB_DWC_HPRT_ADDR) & 0x00061DF5U;
+                if (cur != last_hprt_masked) {
+                    last_hprt_masked = cur;
+                    log_usb_hprt_state("USB bus");
+                }
+            }
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
         }
