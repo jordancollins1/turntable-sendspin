@@ -10,6 +10,7 @@
 
 #include "driver/gpio.h"
 #include "esp_log.h"
+#include "esp_ota_ops.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -88,6 +89,9 @@ extern "C" void app_main(void) {
 
     // 7. Physical BOOT button handler
     xTaskCreatePinnedToCore(button_task, "boot_btn", 3072, nullptr, 2, nullptr, 0);
+
+    // Confirm OTA image healthy once all subsystems (Display, Wi-Fi, Web UI, Sendspin, USB) initialized cleanly
+    esp_ota_mark_app_valid_cancel_rollback();
 
     ESP_LOGI(TAG, "All subsystems initialized");
 }

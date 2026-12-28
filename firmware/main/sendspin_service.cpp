@@ -197,11 +197,11 @@ static void sendspin_task(void*) {
     c_cfg.pairing_code_out_channels = {SendspinPairingCodeChannel::DISPLAY};
     c_cfg.pairing_code_formats = {SendspinPairingCodeFormat::DIGITS};
     c_cfg.inbound_ring_location = MemoryLocation::PREFER_EXTERNAL;
-    c_cfg.noise_buffer_location = MemoryLocation::PREFER_INTERNAL;
-    c_cfg.protocol_task_psram_stack = false;
-    c_cfg.httpd_psram_stack = false;
-    c_cfg.protocol_task_priority = 6;
-    c_cfg.httpd_priority = 6;
+    c_cfg.noise_buffer_location = MemoryLocation::PREFER_EXTERNAL;
+    c_cfg.protocol_task_psram_stack = true;
+    c_cfg.httpd_psram_stack = true;
+    c_cfg.protocol_task_priority = 5;
+    c_cfg.httpd_priority = 5;
 
     s_client = std::make_unique<SendspinClient>(std::move(c_cfg));
     s_client->set_network_provider(&network);
@@ -218,8 +218,8 @@ static void sendspin_task(void*) {
     s_cfg.opus_bitrate = 192000;       // Transparent music quality when Opus is selected
     s_cfg.line_sense = true;           // Required by published sendspin-cpp so set_signal() triggers MA auto-play!
     s_cfg.buffer_location = MemoryLocation::PREFER_EXTERNAL;
-    s_cfg.psram_stack = false;         // Keep encoder task stack in fast internal SRAM
-    s_cfg.priority = 4;                // Below protocol/httpd TX (6) so outbound packets never starve
+    s_cfg.psram_stack = true;          // Keep large encoder stack in 8 MB Octal PSRAM (saves internal DRAM)
+    s_cfg.priority = 3;                // Below protocol/httpd TX (5) so outbound packets never starve
 
     auto& source = s_client->add_source(std::move(s_cfg));
     source.set_listener(&source_listener);

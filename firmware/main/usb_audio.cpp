@@ -190,11 +190,11 @@ static void uac_manager_task(void*) {
             uac_host_device_config_t dev_cfg{};
             dev_cfg.addr = evt.addr;
             dev_cfg.iface_num = evt.iface_num;
-            dev_cfg.buffer_size = CHUNK_BYTES * 8;      // 160 ms internal SRAM ring inside UAC driver
+            dev_cfg.buffer_size = CHUNK_BYTES * 8;      // 160 ms Octal PSRAM ring inside UAC driver
             dev_cfg.buffer_threshold = CHUNK_BYTES;     // Wake every 20 ms
             dev_cfg.callback = uac_device_cb;
             dev_cfg.callback_arg = nullptr;
-            dev_cfg.buffer_heap_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+            dev_cfg.buffer_heap_caps = MALLOC_CAP_SPIRAM;
 
             uac_host_device_handle_t handle = nullptr;
             esp_err_t err = uac_host_device_open(&dev_cfg, &handle);
