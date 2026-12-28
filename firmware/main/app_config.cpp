@@ -79,7 +79,7 @@ void app_config_init() {
     s_cfg.threshold_dbfs = static_cast<float>(nvs_get_i32_or(h, "thresh_x10", -450)) / 10.0f;
     s_cfg.present_hold_ms = nvs_get_u32_or(h, "pres_ms", 600);
     s_cfg.absent_hold_ms = nvs_get_u32_or(h, "abs_ms", 15000);
-    s_cfg.usb_swap_dp_dm = nvs_get_u8_or(h, "usb_swap", 1) != 0;
+    s_cfg.usb_swap_dp_dm = nvs_get_u8_or(h, "usb_swap", 0) != 0;
 
     s_cfg.shazam_url = nvs_get_str_or(h, "shaz_url", "");
     s_cfg.auto_recognize = nvs_get_u8_or(h, "auto_rec", 1) != 0;

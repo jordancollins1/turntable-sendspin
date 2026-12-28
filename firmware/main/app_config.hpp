@@ -19,7 +19,7 @@ struct AppConfig {
     float threshold_dbfs = -45.0f;       // Signal present threshold in dBFS
     uint32_t present_hold_ms = 600;      // Audio must stay above threshold this long to trigger
     uint32_t absent_hold_ms = 15000;     // Silence duration before marking idle
-    bool usb_swap_dp_dm = true;          // Hardware USB_WRAP D+/D- swap (GPIO19=D+, GPIO20=D-)
+    bool usb_swap_dp_dm = false;         // Optional hardware USB_WRAP D+/D- swap (OFF = native GPIO19=D-, GPIO20=D+)
 
     // Unraid Shazam companion (optional — audio NEVER goes through Unraid)
     std::string shazam_url;              // e.g. "http://192.168.1.50:8383"

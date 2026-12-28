@@ -98,6 +98,7 @@ static void usb_host_lib_task(void*) {
     esp_log_level_set("HUB", ESP_LOG_DEBUG);
     esp_log_level_set("HCD DWC", ESP_LOG_DEBUG);
     esp_log_level_set("USBH", ESP_LOG_DEBUG);
+    esp_log_level_set("ENUM", ESP_LOG_VERBOSE);
     esp_log_level_set("uac-host", ESP_LOG_DEBUG);
 
     usb_host_config_t host_cfg{};
@@ -157,7 +158,25 @@ static void uac_manager_task(void*) {
     ESP_LOGI(TAG, "USB UAC Host driver ready — waiting for ART USB Phono Plus");
 
     UacEvt evt{};
-    while (xQueueReceive(s_uac_evt_q, &evt, portMAX_DELAY) == pdTRUE) {
+    uint32_t enum_retries = 0;
+    while (true) {
+        if (xQueueReceive(s_uac_evt_q, &evt, pdMS_TO_TICKS(4000)) != pdTRUE) {
+            if (s_rx_handle == nullptr) {
+                uint32_t hprt = REG_READ(USB_DWC_HPRT_ADDR);
+                if ((hprt & 1U) == 0U) {
+                    enum_retries = 0;
+                } else if (enum_retries < 3) {
+                    ++enum_retries;
+                    ESP_LOGW(TAG, "USB device present (HPRT=0x%08lx) but not enumerated — cycling root port (%lu/3)",
+                             static_cast<unsigned long>(hprt), static_cast<unsigned long>(enum_retries));
+                    usb_host_lib_set_root_port_power(false);
+                    vTaskDelay(pdMS_TO_TICKS(150));
+                    usb_host_lib_set_root_port_power(true);
+                }
+            }
+            continue;
+        }
+        enum_retries = 0;
         if (evt.kind == UacEvtKind::RX_CONNECTED) {
             if (s_rx_handle != nullptr) {
                 ESP_LOGW(TAG, "RX device already open; ignoring duplicate connect");
