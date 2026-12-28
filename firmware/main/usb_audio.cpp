@@ -2,6 +2,7 @@
 
 #include "app_config.hpp"
 #include "app_state.hpp"
+#include "mp3_stream.hpp"
 #include "sendspin_service.hpp"
 
 #include "esp_heap_caps.h"
@@ -434,8 +435,9 @@ static void usb_capture_task(void*) {
         const int64_t capture_time_us = static_cast<int64_t>(std::llround(stream_clock_us));
         stream_clock_us += chunk_us;
 
-        // 1. Forward immediately to Sendspin SourceRole with jitter-free sample-clock timestamp
+        // 1. Forward immediately to Sendspin SourceRole & Direct HTTP MP3 Cast stream
         sendspin_service_write_audio(pcm_buf, bytes_read, capture_time_us);
+        mp3_stream_write_audio(pcm_buf, bytes_read);
 
         // Periodic 10-second streaming telemetry to pinpoint USB vs Wi-Fi vs MA issues cleanly
         if (st.sendspin_streaming.load(std::memory_order_relaxed)) {

@@ -50,6 +50,9 @@ struct AppRuntimeState {
     std::string pairing_code;            // Non-empty when MA shows 6-digit PIN
     bool pairing_window_prompt = false;  // True when user gesture needed to admit pairing
 
+    // Direct HTTP MP3 Cast stream (:8080/stream.mp3)
+    std::atomic<int> mp3_listeners{0};
+
     // Track / Shazam
     std::atomic<bool> recognizing{false};
     std::string last_shazam_status;

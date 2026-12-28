@@ -75,6 +75,7 @@ button.danger{background:#472222;color:#ffb4ae;border:1px solid #6b2f2f}
     <h2>Live Status</h2>
     <div class="row"><span>USB Preamp</span><strong id="st-usb">—</strong></div>
     <div class="row"><span>Sendspin</span><strong id="st-ss">—</strong></div>
+    <div class="row"><span>Direct MP3 Cast</span><strong id="st-mp3">—</strong></div>
     <div class="row"><span>Line Sense</span><strong id="st-sig">—</strong></div>
     <div class="row"><span>Audio Level</span><strong id="st-db">-96 dBFS</strong></div>
     <div class="vu-wrap"><div class="vu-bar" id="vu"></div></div>
@@ -202,6 +203,9 @@ async function pollStatus(){
     $('hdr-status').textContent=s.ap_mode?('Setup AP: '+s.ap_ssid):(s.wifi_connected?s.ip_addr:'Wi-Fi connecting');
     $('st-usb').textContent=s.usb_connected?(s.usb_product+' ('+(s.sample_rate/1000)+'kHz)'):'Not detected';
     $('st-ss').textContent=s.sendspin_streaming?'Streaming to MA':(s.sendspin_connected?(s.sendspin_paired?'Paired & Ready':'Connected (Unpaired)'):'Waiting for MA');
+    if(s.mp3_stream_url){
+      $('st-mp3').innerHTML='<a href="'+s.mp3_stream_url+'" target="_blank" style="color:var(--gold);text-decoration:none">'+(s.mp3_listeners>0?('Casting ('+s.mp3_listeners+' active)'):'Ready (:8080/stream.mp3)')+'</a>';
+    }else{$('st-mp3').textContent='Waiting for Wi-Fi';}
     $('st-sig').textContent=s.signal_present?'ACTIVE (Playing)':'Idle';
     $('st-db').textContent=s.rms_dbfs.toFixed(1)+' dBFS';
     const pct=Math.max(0,Math.min(100,(s.rms_dbfs+65)/65*100));
@@ -328,6 +332,7 @@ static esp_err_t send_json(httpd_req_t* req, const JsonDocument& doc, const char
     serializeJson(doc, out);
     httpd_resp_set_status(req, status);
     httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Connection", "close");
     return httpd_resp_send(req, out.c_str(), static_cast<ssize_t>(out.size()));
 }
 
@@ -345,6 +350,7 @@ static esp_err_t handle_captive_redirect(httpd_req_t* req) {
 static esp_err_t handle_logs(httpd_req_t* req) {
     std::string text = log_buffer_snapshot();
     httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    httpd_resp_set_hdr(req, "Connection", "close");
     return httpd_resp_send(req, text.c_str(), static_cast<ssize_t>(text.size()));
 }
 
@@ -361,11 +367,13 @@ static esp_err_t handle_status(httpd_req_t* req) {
     doc["sendspin_connected"] = st.sendspin_connected.load();
     doc["sendspin_paired"] = st.sendspin_paired.load();
     doc["sendspin_streaming"] = st.sendspin_streaming.load();
+    doc["mp3_listeners"] = st.mp3_listeners.load();
     doc["dropped_writes"] = st.dropped_writes.load();
     doc["recognizing"] = st.recognizing.load();
 
     xSemaphoreTake(st.lock, portMAX_DELAY);
     doc["ip_addr"] = st.ip_addr;
+    doc["mp3_stream_url"] = st.ip_addr.empty() ? "" : ("http://" + st.ip_addr + ":8080/stream.mp3");
     doc["ap_ssid"] = st.ap_ssid;
     doc["usb_product"] = st.usb_product;
     doc["sample_rate"] = st.sample_rate;
@@ -603,7 +611,9 @@ void web_ui_init() {
     cfg.ctrl_port = ESP_HTTPD_DEF_CTRL_PORT; // Sendspin uses DEF_CTRL_PORT + 1
     cfg.max_uri_handlers = 18;
     cfg.max_open_sockets = 8;
-    cfg.task_priority = 2; // Keep Web UI below Sendspin audio (4-6) and USB Host (7-10)
+    cfg.recv_wait_timeout = 3;
+    cfg.send_wait_timeout = 3;
+    cfg.task_priority = 3; // Responsive Web UI/HA API while still below Sendspin/MP3 TX (5-6) and USB Host (7-10)
     cfg.core_id = 0;
     cfg.stack_size = 8192;
     cfg.lru_purge_enable = true;

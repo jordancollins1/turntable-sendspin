@@ -424,7 +424,8 @@ static void lvgl_ui_task(void*) {
         const bool usb_ok = st.usb_connected.load(std::memory_order_relaxed);
         const bool sig = st.signal_present.load(std::memory_order_relaxed);
         const bool ss_conn = st.sendspin_connected.load(std::memory_order_relaxed);
-        const bool ss_stream = st.sendspin_streaming.load(std::memory_order_relaxed);
+        const bool ss_stream = st.sendspin_streaming.load(std::memory_order_relaxed) ||
+                               (st.mp3_listeners.load(std::memory_order_relaxed) > 0);
         const bool recognizing = st.recognizing.load(std::memory_order_relaxed);
         const float rms_db = st.rms_dbfs.load(std::memory_order_relaxed);
 
