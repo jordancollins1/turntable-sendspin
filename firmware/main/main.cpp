@@ -49,13 +49,13 @@ static void button_task(void*) {
             wifi_portal_start_ap();
         } else if (!down && pressed) {
             if (!long_fired && (now - press_start_us) >= 50'000LL) {
+                display_st7789_wake(15000);
                 auto& st = app_state();
-                if (!st.sendspin_paired.load() || st.pairing_window_prompt) {
-                    ESP_LOGI(TAG, "BOOT short press -> confirming Sendspin pairing window");
-                    sendspin_service_confirm_pairing_window();
-                } else {
-                    ESP_LOGI(TAG, "BOOT short press -> triggering Shazam recognition");
+                if (st.signal_present.load()) {
+                    ESP_LOGI(TAG, "BOOT short press -> waking display & triggering Shazam");
                     shazam_client_trigger_now();
+                } else {
+                    ESP_LOGI(TAG, "BOOT short press -> waking display for 15s");
                 }
             }
             pressed = false;

@@ -93,6 +93,7 @@ void app_config_init() {
     s_cfg.brightness = std::clamp<uint8_t>(nvs_get_u8_or(h, "bright", 85), 5, 100);
     s_cfg.flip_display = nvs_get_u8_or(h, "flip", 0) != 0;
     s_cfg.invert_colors = nvs_get_u8_or(h, "invert", 1) != 0;
+    s_cfg.sleep_when_idle = nvs_get_u8_or(h, "scr_sleep", 1) != 0;
     s_cfg.gap_x = static_cast<int16_t>(std::clamp<int32_t>(nvs_get_i32_or(h, "gap_x", 0), 0, 120));
     s_cfg.gap_y = static_cast<int16_t>(std::clamp<int32_t>(nvs_get_i32_or(h, "gap_y", 35), 0, 120));
     xSemaphoreGive(s_mutex);
@@ -156,6 +157,7 @@ bool app_config_save(const AppConfig& in) {
     nvs_set_u8(h, "bright", cfg.brightness);
     nvs_set_u8(h, "flip", cfg.flip_display ? 1 : 0);
     nvs_set_u8(h, "invert", cfg.invert_colors ? 1 : 0);
+    nvs_set_u8(h, "scr_sleep", cfg.sleep_when_idle ? 1 : 0);
     nvs_set_i32(h, "gap_x", cfg.gap_x);
     nvs_set_i32(h, "gap_y", cfg.gap_y);
 

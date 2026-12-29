@@ -19,6 +19,7 @@
 #include "lvgl.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -44,6 +45,29 @@ static esp_lcd_panel_handle_t s_panel = nullptr;
 static SemaphoreHandle_t s_lv_mutex = nullptr;
 static SemaphoreHandle_t s_dma_done_sem = nullptr;
 static lv_display_t* s_disp = nullptr;
+
+// Auto-sleep backlight & panel power state
+static std::atomic<uint8_t> s_target_brightness{85};
+static std::atomic<bool> s_sleep_when_idle{true};
+static std::atomic<bool> s_panel_asleep{false};
+static std::atomic<int64_t> s_wake_until_us{0};
+static uint8_t s_current_bl_duty = 0;
+
+static void set_backlight_duty_raw(uint8_t duty) {
+    s_current_bl_duty = duty;
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, duty);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+}
+
+static void fade_backlight_to(uint8_t target_duty, int steps = 12, int step_ms = 20) {
+    const int start = s_current_bl_duty;
+    if (start == target_duty) return;
+    for (int i = 1; i <= steps; ++i) {
+        int d = start + ((static_cast<int>(target_duty) - start) * i) / steps;
+        set_backlight_duty_raw(static_cast<uint8_t>(std::clamp(d, 0, 255)));
+        vTaskDelay(pdMS_TO_TICKS(step_ms));
+    }
+}
 
 // Material You UI widgets
 static lv_obj_t* s_scr = nullptr;
@@ -414,11 +438,13 @@ static void lvgl_ui_task(void*) {
     float spin = 0.0f;
     float smooth_level = 0.0f;
     int ui_tick = 0;
+    int64_t last_in_use_us = 0;
+    bool is_awake = true;
+    static constexpr int64_t IDLE_SLEEP_DELAY_US = 15'000'000LL; // 15s after audio stops -> fade completely off
 
     while (true) {
-        xSemaphoreTake(s_lv_mutex, portMAX_DELAY);
-
         auto& st = app_state();
+        const int64_t now_us = esp_timer_get_time();
         const bool ap_mode = st.ap_mode.load(std::memory_order_relaxed);
         const bool wifi_ok = st.wifi_connected.load(std::memory_order_relaxed);
         const bool usb_ok = st.usb_connected.load(std::memory_order_relaxed);
@@ -428,6 +454,38 @@ static void lvgl_ui_task(void*) {
                                (st.mp3_listeners.load(std::memory_order_relaxed) > 0);
         const bool recognizing = st.recognizing.load(std::memory_order_relaxed);
         const float rms_db = st.rms_dbfs.load(std::memory_order_relaxed);
+
+        const bool in_use = sig || ss_stream || ap_mode;
+        if (in_use) {
+            last_in_use_us = now_us;
+        }
+        const bool want_awake = !s_sleep_when_idle.load(std::memory_order_relaxed) ||
+                                in_use ||
+                                (now_us < s_wake_until_us.load(std::memory_order_relaxed)) ||
+                                (last_in_use_us > 0 && (now_us - last_in_use_us) < IDLE_SLEEP_DELAY_US);
+
+        if (!want_awake) {
+            if (is_awake) {
+                is_awake = false;
+                s_panel_asleep.store(true, std::memory_order_relaxed);
+                fade_backlight_to(0, 14, 20);
+                xSemaphoreTake(s_lv_mutex, portMAX_DELAY);
+                if (s_panel) {
+                    esp_lcd_panel_disp_on_off(s_panel, false);
+                }
+                xSemaphoreGive(s_lv_mutex);
+                ESP_LOGI(TAG, "Turntable idle -> display asleep (backlight 0%%)");
+            }
+            vTaskDelay(pdMS_TO_TICKS(150));
+            continue;
+        }
+
+        const bool waking_now = !is_awake;
+        if (waking_now) {
+            ui_tick = 3; // Force immediate metadata/pill refresh before backlight fades in
+        }
+
+        xSemaphoreTake(s_lv_mutex, portMAX_DELAY);
 
         // Update metadata / art / pairing every ~120ms (3 frames) to stay ultra lightweight
         if (++ui_tick >= 3) {
@@ -584,19 +642,42 @@ static void lvgl_ui_task(void*) {
         }
 
         lv_timer_handler();
-        xSemaphoreGive(s_lv_mutex);
+        if (waking_now) {
+            if (s_panel) {
+                esp_lcd_panel_disp_on_off(s_panel, true);
+            }
+            xSemaphoreGive(s_lv_mutex);
+            is_awake = true;
+            s_panel_asleep.store(false, std::memory_order_relaxed);
+            uint8_t target_duty = static_cast<uint8_t>((static_cast<uint32_t>(s_target_brightness.load()) * 255U) / 100U);
+            fade_backlight_to(target_duty, 10, 18);
+            ESP_LOGI(TAG, "Display awake (brightness %u%%)", s_target_brightness.load());
+        } else {
+            xSemaphoreGive(s_lv_mutex);
+        }
         vTaskDelay(pdMS_TO_TICKS(50)); // 20 FPS keeps EQ silky while cutting SPI/PSRAM bus load by 35%
     }
 }
 
 void display_st7789_set_brightness(uint8_t percent) {
     percent = std::clamp<uint8_t>(percent, 5, 100);
-    uint32_t duty = (percent * 255U) / 100U;
-    ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, duty);
-    ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+    s_target_brightness.store(percent, std::memory_order_relaxed);
+    if (!s_panel_asleep.load(std::memory_order_relaxed)) {
+        uint8_t duty = static_cast<uint8_t>((static_cast<uint32_t>(percent) * 255U) / 100U);
+        set_backlight_duty_raw(duty);
+    }
 }
 
-void display_st7789_apply_settings(uint8_t brightness, bool flip, bool invert, int16_t gap_x, int16_t gap_y) {
+void display_st7789_wake(uint32_t hold_ms) {
+    const int64_t until = esp_timer_get_time() + static_cast<int64_t>(hold_ms) * 1000LL;
+    if (until > s_wake_until_us.load(std::memory_order_relaxed)) {
+        s_wake_until_us.store(until, std::memory_order_relaxed);
+    }
+}
+
+void display_st7789_apply_settings(uint8_t brightness, bool flip, bool invert, bool sleep_when_idle, int16_t gap_x, int16_t gap_y) {
+    s_sleep_when_idle.store(sleep_when_idle, std::memory_order_relaxed);
+    display_st7789_wake(15000);
     display_st7789_set_brightness(brightness);
     if (s_panel) {
         if (s_lv_mutex) xSemaphoreTake(s_lv_mutex, portMAX_DELAY);
@@ -662,7 +743,9 @@ void display_st7789_init() {
 
     ESP_ERROR_CHECK(esp_lcd_panel_reset(s_panel));
     ESP_ERROR_CHECK(esp_lcd_panel_init(s_panel));
-    display_st7789_apply_settings(cfg.brightness, cfg.flip_display, cfg.invert_colors, cfg.gap_x, cfg.gap_y);
+    // Show boot screen briefly for 10s, then auto-sleep to 0% if idle
+    s_wake_until_us.store(esp_timer_get_time() + 10'000'000LL, std::memory_order_relaxed);
+    display_st7789_apply_settings(cfg.brightness, cfg.flip_display, cfg.invert_colors, cfg.sleep_when_idle, cfg.gap_x, cfg.gap_y);
     ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(s_panel, true));
 
     // Allocate 144x144 art buffer in PSRAM

@@ -36,6 +36,7 @@ struct AppConfig {
     uint8_t brightness = 85;             // 5..100 %
     bool flip_display = false;           // Rotate 180 deg in landscape
     bool invert_colors = true;           // IPS ST7789 panels usually need color inversion
+    bool sleep_when_idle = true;         // Turn screen & backlight completely OFF unless audio is playing
     int16_t gap_x = 0;                   // Panel X pixel offset (landscape 320px axis)
     int16_t gap_y = 35;                  // Panel Y pixel offset (170px active inside 240px GRAM)
 };
