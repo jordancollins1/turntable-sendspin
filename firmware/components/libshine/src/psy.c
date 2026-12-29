@@ -1965,7 +1965,7 @@ static int amplify(const psy_bands_t *map, scalefactors_t *s, const int *over,
 void shine_psy_granule_bits(shine_global_config *config, int gr) {
   psy_model_t *model = config->psy;
   const int channels = config->wave.channels;
-  const int *pe = &model->pe[gr][model->ms ? 2 : 0];
+  const int32_t *pe = &model->pe[gr][model->ms ? 2 : 0];
   const int64_t mean = config->mean_bits;
   const int reservoir = config->ResvSize;
   int64_t pe_granule = pe[0] + (channels == 2 ? pe[1] : 0);
@@ -2015,7 +2015,7 @@ static int first_channel_bits(int granule_bits, const int32_t *pe,
 /* §3.1: the granule's bits, shared by perceptual entropy. */
 int shine_psy_channel_bits(const shine_global_config *config, int gr, int ch) {
   const psy_model_t *model = config->psy;
-  const int *pe = &model->pe[gr][model->ms ? 2 : 0];
+  const int32_t *pe = &model->pe[gr][model->ms ? 2 : 0];
   int granule_bits = model->granule_bits[gr], first;
 
   if (config->wave.channels == 1)

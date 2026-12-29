@@ -21,4 +21,4 @@ idf_component_register(
 )
 
 target_compile_definitions(${COMPONENT_LIB} PRIVATE SHINE_NO_ENVIRONMENT=1)
-target_compile_options(${COMPONENT_LIB} PRIVATE -O3 -funroll-loops -fsigned-char -Wno-unused-function -Wno-sign-compare -Wno-unused-parameter)
+target_compile_options(${COMPONENT_LIB} PRIVATE -O3 -funroll-loops -fsigned-char -Wno-unused-function -Wno-sign-compare -Wno-unused-parameter -Wno-error=incompatible-pointer-types)
