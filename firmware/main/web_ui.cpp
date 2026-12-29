@@ -611,7 +611,7 @@ void web_ui_init() {
     cfg.max_open_sockets = 8;
     cfg.recv_wait_timeout = 3;
     cfg.send_wait_timeout = 3;
-    cfg.task_priority = 3; // Responsive Web UI/HA API while still below Sendspin/MP3 TX (5-6) and USB Host (7-10)
+    cfg.task_priority = 4; // Above mp3_enc (2) & Shazam (1) so Web UI/HA API can never freeze; below MP3 TX (5)
     cfg.core_id = 0;
     cfg.stack_size = 8192;
     cfg.lru_purge_enable = true;

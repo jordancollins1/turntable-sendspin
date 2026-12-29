@@ -43,6 +43,7 @@ static std::atomic<uint64_t> s_pcm_read_pos{0};
 static uint8_t* s_mp3_ring = nullptr;
 static std::atomic<uint64_t> s_mp3_write_pos{0};
 static std::atomic<int> s_active_listeners{0};
+static std::atomic<uint32_t> s_tx_bytes_total{0};
 
 static bool should_encode_now() {
     return s_active_listeners.load(std::memory_order_relaxed) > 0 ||
@@ -101,19 +102,29 @@ static void mp3_encoder_task(void*) {
 
     const int samples_per_pass = shine_samples_per_pass(enc);
     const size_t pass_bytes = static_cast<size_t>(samples_per_pass) * MP3_CHANNELS * sizeof(int16_t); // 4608 B
+    // Keep hot 4.6 KB input buffer in internal SRAM so shine's filterbank doesn't thrash PSRAM
     auto* pass_buf = static_cast<int16_t*>(
-        heap_caps_malloc(pass_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        heap_caps_malloc(pass_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     if (!pass_buf) {
-        pass_buf = static_cast<int16_t*>(malloc(pass_bytes));
+        pass_buf = static_cast<int16_t*>(
+            heap_caps_malloc(pass_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     }
 
-    ESP_LOGI(TAG, "MP3 encoder ready (%d Hz, %d ch, %d kbps CBR, %u B/pass)",
-             MP3_SAMPLE_RATE, MP3_CHANNELS, MP3_BITRATE_KBPS, static_cast<unsigned>(pass_bytes));
+    ESP_LOGI(TAG, "MP3 encoder ready on core %d (%d Hz, %d ch, %d kbps CBR, %u B/pass)",
+             xPortGetCoreID(), MP3_SAMPLE_RATE, MP3_CHANNELS, MP3_BITRATE_KBPS,
+             static_cast<unsigned>(pass_bytes));
+
+    int64_t stat_start_us = 0;
+    int64_t stat_enc_sum_us = 0;
+    int64_t stat_enc_max_us = 0;
+    uint32_t stat_frames = 0;
+    uint32_t stat_last_tx = 0;
 
     while (true) {
         if (!should_encode_now()) {
             // Drain stale PCM while idle so next needle drop starts clean
             s_pcm_read_pos.store(s_pcm_write_pos.load(std::memory_order_acquire), std::memory_order_release);
+            stat_start_us = 0;
             vTaskDelay(pdMS_TO_TICKS(40));
             continue;
         }
@@ -121,7 +132,7 @@ static void mp3_encoder_task(void*) {
         uint64_t r = s_pcm_read_pos.load(std::memory_order_relaxed);
         uint64_t w = s_pcm_write_pos.load(std::memory_order_acquire);
         if (w < r || (w - r) < pass_bytes) {
-            vTaskDelay(pdMS_TO_TICKS(5));
+            vTaskDelay(pdMS_TO_TICKS(4));
             continue;
         }
 
@@ -140,11 +151,45 @@ static void mp3_encoder_task(void*) {
         }
         s_pcm_read_pos.store(r + pass_bytes, std::memory_order_release);
 
+        const int64_t t0 = esp_timer_get_time();
         int written = 0;
         unsigned char* mp3_out = shine_encode_buffer_interleaved(enc, pass_buf, &written);
+        const int64_t enc_us = esp_timer_get_time() - t0;
+
         if (mp3_out && written > 0) {
             push_mp3_bytes(mp3_out, static_cast<size_t>(written));
         }
+
+        // Periodic 10s telemetry so we can verify real-time headroom & Cast TX rate
+        const int64_t now_us = t0 + enc_us;
+        if (stat_start_us == 0) {
+            stat_start_us = now_us;
+            stat_enc_sum_us = 0;
+            stat_enc_max_us = 0;
+            stat_frames = 0;
+            stat_last_tx = s_tx_bytes_total.load(std::memory_order_relaxed);
+        }
+        stat_enc_sum_us += enc_us;
+        if (enc_us > stat_enc_max_us) stat_enc_max_us = enc_us;
+        ++stat_frames;
+        if (now_us - stat_start_us >= 10'000'000LL) {
+            const uint32_t tx_now = s_tx_bytes_total.load(std::memory_order_relaxed);
+            const uint32_t tx_kb = (tx_now - stat_last_tx) / 1024U;
+            const double avg_ms = stat_frames ? (static_cast<double>(stat_enc_sum_us) / (1000.0 * stat_frames)) : 0.0;
+            ESP_LOGI(TAG, "MP3 stats (10s): enc_avg=%.1f ms, enc_max=%.1f ms, frames=%lu, listeners=%d, tx=%lu KB",
+                     avg_ms, static_cast<double>(stat_enc_max_us) / 1000.0,
+                     static_cast<unsigned long>(stat_frames),
+                     s_active_listeners.load(std::memory_order_relaxed),
+                     static_cast<unsigned long>(tx_kb));
+            stat_start_us = now_us;
+            stat_enc_sum_us = 0;
+            stat_enc_max_us = 0;
+            stat_frames = 0;
+            stat_last_tx = tx_now;
+        }
+
+        // Always yield >=1 tick after every 24 ms frame so IDLE/TWDT/WebUI/Display can NEVER starve!
+        vTaskDelay(pdMS_TO_TICKS(1));
     }
 }
 
@@ -154,7 +199,7 @@ struct StreamClient {
     bool is_head = false;
     uint64_t read_pos = 0;
     int64_t last_send_us = 0;
-    char req_buf[384] = {};
+    char req_buf[1536] = {};
     size_t req_len = 0;
 };
 
@@ -220,8 +265,18 @@ static void mp3_http_server_task(void*) {
         "Cache-Control: no-cache, no-store, must-revalidate\r\n"
         "Pragma: no-cache\r\n"
         "Access-Control-Allow-Origin: *\r\n"
+        "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n"
+        "Access-Control-Allow-Headers: *\r\n"
         "icy-name: Turntable\r\n"
         "icy-br: 256\r\n"
+        "Connection: close\r\n\r\n";
+
+    static const char* kHttpOptions =
+        "HTTP/1.1 204 No Content\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n"
+        "Access-Control-Allow-Headers: *\r\n"
+        "Access-Control-Max-Age: 86400\r\n"
         "Connection: close\r\n\r\n";
 
     static const char* kHttp404 =
@@ -264,7 +319,8 @@ static void mp3_http_server_task(void*) {
                 slot = 0;
                 close_client(clients[slot]);
             }
-            clients[slot] = StreamClient{};
+            // Zero in-place in PSRAM (never construct a 1.6 KB temporary StreamClient on the stack!)
+            memset(&clients[slot], 0, sizeof(StreamClient));
             clients[slot].fd = cfd;
             clients[slot].last_send_us = esp_timer_get_time();
         }
@@ -288,17 +344,34 @@ static void mp3_http_server_task(void*) {
                     c.req_len += static_cast<size_t>(r);
                     c.req_buf[c.req_len] = '\0';
                     if (strstr(c.req_buf, "\r\n\r\n") || c.req_len >= sizeof(c.req_buf) - 1) {
+                        // Extract first request line for clean diagnostic logging
+                        char req_line[96] = {};
+                        const char* crlf = strstr(c.req_buf, "\r\n");
+                        size_t line_len = crlf ? static_cast<size_t>(crlf - c.req_buf) : c.req_len;
+                        line_len = std::min(line_len, sizeof(req_line) - 1);
+                        memcpy(req_line, c.req_buf, line_len);
+                        ESP_LOGI(TAG, "MP3 HTTP slot %d: %s", i, req_line);
+
+                        if (strncmp(c.req_buf, "OPTIONS ", 8) == 0) {
+                            send(c.fd, kHttpOptions, strlen(kHttpOptions), 0);
+                            close_client(c);
+                            continue;
+                        }
+
                         c.is_head = (strncmp(c.req_buf, "HEAD ", 5) == 0);
-                        bool ok_path = (strstr(c.req_buf, " /stream.mp3") != nullptr) ||
-                                       (strstr(c.req_buf, " / ") != nullptr) ||
-                                       (strstr(c.req_buf, " /?") != nullptr) ||
-                                       (strstr(c.req_buf, " /stream ") != nullptr);
+                        bool ok_path = (strstr(req_line, " /stream.mp3") != nullptr) ||
+                                       (strstr(req_line, " / ") != nullptr) ||
+                                       (strstr(req_line, " /?") != nullptr) ||
+                                       (strstr(req_line, " /stream ") != nullptr);
                         if (!ok_path) {
                             send(c.fd, kHttp404, strlen(kHttp404), 0);
                             close_client(c);
                             continue;
                         }
-                        send(c.fd, kHttpOkHeaders, strlen(kHttpOkHeaders), 0);
+                        if (send(c.fd, kHttpOkHeaders, strlen(kHttpOkHeaders), 0) <= 0) {
+                            close_client(c);
+                            continue;
+                        }
                         if (c.is_head) {
                             close_client(c);
                             continue;
@@ -312,7 +385,7 @@ static void mp3_http_server_task(void*) {
                         uint64_t back = std::min<uint64_t>(avail, PREROLL_BYTES);
                         back -= (back % MP3_FRAME_BYTES);
                         c.read_pos = w - back;
-                        ESP_LOGI(TAG, "MP3 listener connected (slot %d, pre-roll=%u KB)",
+                        ESP_LOGI(TAG, "MP3 listener streaming (slot %d, pre-roll=%u KB)",
                                  i, static_cast<unsigned>(back / 1024));
                     }
                 } else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
@@ -348,6 +421,7 @@ static void mp3_http_server_task(void*) {
             if (n > 0) {
                 c.read_pos += static_cast<uint64_t>(n);
                 c.last_send_us = now_us;
+                s_tx_bytes_total.fetch_add(static_cast<uint32_t>(n), std::memory_order_relaxed);
                 sent_any = true;
             } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
                 if (now_us - c.last_send_us > 12'000'000LL) {
@@ -377,10 +451,12 @@ void mp3_stream_init() {
         return;
     }
 
-    // Encoder pinned to Core 1 (16 KB PSRAM stack -> 0 internal DRAM), HTTP server on Core 0 (8 KB PSRAM stack)
-    if (xTaskCreatePinnedToCoreWithCaps(
-            mp3_encoder_task, "mp3_enc", 16384, nullptr, 4, nullptr, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
-        xTaskCreatePinnedToCore(mp3_encoder_task, "mp3_enc", 12288, nullptr, 4, nullptr, 1);
+    // Encoder on Core 0 at Priority 2 (BELOW Wi-Fi 23, LWIP 18, mp3_http 5, WebUI 4, and completely OFF
+    // Core 1 so USB capture & 1.9" ST7789 display can NEVER starve or freeze!). Fast 8 KB internal SRAM
+    // stack keeps shine's hot filterbank & quantization arrays out of slow PSRAM.
+    if (xTaskCreatePinnedToCore(mp3_encoder_task, "mp3_enc", 8192, nullptr, 2, nullptr, 0) != pdPASS) {
+        xTaskCreatePinnedToCoreWithCaps(
+            mp3_encoder_task, "mp3_enc", 12288, nullptr, 2, nullptr, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     }
     if (xTaskCreatePinnedToCoreWithCaps(
             mp3_http_server_task, "mp3_http", 8192, nullptr, 5, nullptr, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {

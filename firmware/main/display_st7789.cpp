@@ -449,8 +449,8 @@ static void lvgl_ui_task(void*) {
                 last_art_ver = art_ver;
                 if (has_art && s_art_disp_buf) {
                     resize_art_to_card(st.art_rgb565, s_art_disp_buf);
-                    TonalPalette pal = extract_material_you_palette(s_art_disp_buf, ART_CARD_SZ, ART_CARD_SZ);
                     xSemaphoreGive(st.lock);
+                    TonalPalette pal = extract_material_you_palette(s_art_disp_buf, ART_CARD_SZ, ART_CARD_SZ);
                     apply_palette(pal);
                     s_art_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
                     s_art_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
@@ -690,9 +690,9 @@ void display_st7789_init() {
     build_material_you_ui();
 
     ESP_LOGI(TAG, "1.9\" ST7789 Material You LVGL 9 UI initialized (320x170, gap=%d,%d)", cfg.gap_x, cfg.gap_y);
-    // Stack in Octal PSRAM (lvgl_ui never writes flash/NVS) frees +6 KB internal DRAM
+    // Stack in Octal PSRAM (lvgl_ui never writes flash/NVS) frees +6 KB internal DRAM; prio 3 stays responsive
     if (xTaskCreatePinnedToCoreWithCaps(
-            lvgl_ui_task, "lvgl_ui", 6144, nullptr, 2, nullptr, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
-        xTaskCreatePinnedToCore(lvgl_ui_task, "lvgl_ui", 6144, nullptr, 2, nullptr, 1);
+            lvgl_ui_task, "lvgl_ui", 6144, nullptr, 3, nullptr, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        xTaskCreatePinnedToCore(lvgl_ui_task, "lvgl_ui", 6144, nullptr, 3, nullptr, 1);
     }
 }
