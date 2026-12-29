@@ -206,8 +206,12 @@ static void mp3_http_server_task(void*) {
         return;
     }
 
+    std::string ip_copy;
+    xSemaphoreTake(app_state().lock, portMAX_DELAY);
+    ip_copy = app_state().ip_addr;
+    xSemaphoreGive(app_state().lock);
     ESP_LOGI(TAG, "Direct HTTP MP3 stream listening on http://%s:%u/stream.mp3 (256 kbps CBR)",
-             app_state().ip_addr.c_str(), MP3_STREAM_PORT);
+             ip_copy.c_str(), MP3_STREAM_PORT);
 
     static const char* kHttpOkHeaders =
         "HTTP/1.1 200 OK\r\n"
@@ -223,8 +227,21 @@ static void mp3_http_server_task(void*) {
     static const char* kHttp404 =
         "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";
 
-    StreamClient clients[MAX_CLIENTS];
-    uint8_t tx_chunk[3072]; // 4 exact 768-byte MP3 frames per write (~96 ms)
+    // Heap/PSRAM storage (NOT stack!) so mp3_http never risks stack overflow
+    auto* clients = static_cast<StreamClient*>(
+        heap_caps_calloc(MAX_CLIENTS, sizeof(StreamClient), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    auto* tx_chunk = static_cast<uint8_t*>(
+        heap_caps_malloc(3072, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!clients || !tx_chunk) {
+        ESP_LOGE(TAG, "Out of PSRAM for MP3 HTTP client table!");
+        close(listen_fd);
+        vTaskDelete(nullptr);
+        return;
+    }
+    for (int i = 0; i < MAX_CLIENTS; ++i) {
+        clients[i].fd = -1;
+    }
+    static constexpr size_t TX_CHUNK_SIZE = 3072; // 4 exact 768-byte MP3 frames per write (~96 ms)
 
     while (true) {
         // 1. Accept any incoming client connections
@@ -319,7 +336,7 @@ static void mp3_http_server_task(void*) {
                 c.read_pos -= (c.read_pos % MP3_FRAME_BYTES);
             }
 
-            size_t to_send = static_cast<size_t>(std::min<uint64_t>(w - c.read_pos, sizeof(tx_chunk)));
+            size_t to_send = static_cast<size_t>(std::min<uint64_t>(w - c.read_pos, TX_CHUNK_SIZE));
             size_t idx = static_cast<size_t>(c.read_pos % MP3_RING_BYTES);
             size_t first = std::min(to_send, MP3_RING_BYTES - idx);
             memcpy(tx_chunk, s_mp3_ring + idx, first);
@@ -360,13 +377,13 @@ void mp3_stream_init() {
         return;
     }
 
-    // Encoder pinned to Core 1 (PSRAM stack -> 0 internal DRAM), HTTP server on Core 0 (PSRAM stack)
+    // Encoder pinned to Core 1 (16 KB PSRAM stack -> 0 internal DRAM), HTTP server on Core 0 (8 KB PSRAM stack)
     if (xTaskCreatePinnedToCoreWithCaps(
-            mp3_encoder_task, "mp3_enc", 8192, nullptr, 4, nullptr, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
-        xTaskCreatePinnedToCore(mp3_encoder_task, "mp3_enc", 8192, nullptr, 4, nullptr, 1);
+            mp3_encoder_task, "mp3_enc", 16384, nullptr, 4, nullptr, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        xTaskCreatePinnedToCore(mp3_encoder_task, "mp3_enc", 12288, nullptr, 4, nullptr, 1);
     }
     if (xTaskCreatePinnedToCoreWithCaps(
-            mp3_http_server_task, "mp3_http", 6144, nullptr, 5, nullptr, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
-        xTaskCreatePinnedToCore(mp3_http_server_task, "mp3_http", 6144, nullptr, 5, nullptr, 0);
+            mp3_http_server_task, "mp3_http", 8192, nullptr, 5, nullptr, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        xTaskCreatePinnedToCore(mp3_http_server_task, "mp3_http", 8192, nullptr, 5, nullptr, 0);
     }
 }

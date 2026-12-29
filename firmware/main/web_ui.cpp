@@ -332,7 +332,6 @@ static esp_err_t send_json(httpd_req_t* req, const JsonDocument& doc, const char
     serializeJson(doc, out);
     httpd_resp_set_status(req, status);
     httpd_resp_set_type(req, "application/json");
-    httpd_resp_set_hdr(req, "Connection", "close");
     return httpd_resp_send(req, out.c_str(), static_cast<ssize_t>(out.size()));
 }
 
@@ -350,7 +349,6 @@ static esp_err_t handle_captive_redirect(httpd_req_t* req) {
 static esp_err_t handle_logs(httpd_req_t* req) {
     std::string text = log_buffer_snapshot();
     httpd_resp_set_type(req, "text/plain; charset=utf-8");
-    httpd_resp_set_hdr(req, "Connection", "close");
     return httpd_resp_send(req, text.c_str(), static_cast<ssize_t>(text.size()));
 }
 
