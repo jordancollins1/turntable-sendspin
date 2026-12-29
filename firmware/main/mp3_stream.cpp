@@ -3,8 +3,6 @@
 #include "app_state.hpp"
 #include "wifi_portal.hpp"
 
-#include "shine.h"
-
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -22,47 +20,34 @@
 #include <cstring>
 #include <fcntl.h>
 
-static const char* TAG = "mp3_stream";
+static const char* TAG = "wav_stream";
 
-// 48 kHz / 16-bit / stereo -> 256 kbps CBR MP3 (exact 768 bytes per 24 ms frame = 32 KB/s!)
-static constexpr int MP3_SAMPLE_RATE = 48000;
-static constexpr int MP3_CHANNELS = 2;
-static constexpr int MP3_BITRATE_KBPS = 256;
-static constexpr size_t MP3_FRAME_BYTES = 768;          // 144 * 256000 / 48000 = exact 768 B/frame
-static constexpr size_t PCM_RING_BYTES = 64 * 1024;     // ~340 ms PCM input cushion in PSRAM
-static constexpr size_t MP3_RING_BYTES = MP3_FRAME_BYTES * 170; // ~130 KB (~4.08s MP3 ring in PSRAM)
-static constexpr size_t PREROLL_BYTES = MP3_FRAME_BYTES * 62;   // ~1.49s instant pre-roll burst for Google Cast!
+// Zero-CPU lossless 48 kHz / 16-bit / stereo HTTP WAV stream (192 KB/s = 1.536 Mbps)
+// 512 KB PSRAM ring = 2.73 seconds of studio-grade PCM with 0.00 ms encoder CPU overhead!
+static constexpr uint32_t WAV_SAMPLE_RATE = 48000;
+static constexpr uint16_t WAV_CHANNELS = 2;
+static constexpr uint16_t WAV_BITS = 16;
+static constexpr size_t PCM_FRAME_BYTES = WAV_CHANNELS * (WAV_BITS / 8);   // 4 bytes/frame
+static constexpr size_t PCM_RING_BYTES = 512 * 1024;                        // 2.73 s in PSRAM (divisible by 4)
+static constexpr size_t PREROLL_BYTES = 144 * 1024;                         // 0.75 s instant burst for Cast/Chrome
+static constexpr size_t TX_CHUNK_SIZE = 7680;                               // 40 ms stereo PCM (~5.3 TCP MSS)
 static constexpr int MAX_CLIENTS = 4;
 
-// Lock-free-friendly PSRAM PCM ring (single producer usb_cap, single consumer mp3_enc)
+// Lock-free single-producer (usb_cap) / multi-reader (wav_http) PSRAM ring
 static uint8_t* s_pcm_ring = nullptr;
 static std::atomic<uint64_t> s_pcm_write_pos{0};
-static std::atomic<uint64_t> s_pcm_read_pos{0};
-
-// PSRAM MP3 circular ring (single producer mp3_enc, multi-reader mp3_http)
-static uint8_t* s_mp3_ring = nullptr;
-static std::atomic<uint64_t> s_mp3_write_pos{0};
 static std::atomic<int> s_active_listeners{0};
 static std::atomic<uint32_t> s_tx_bytes_total{0};
-
-static bool should_encode_now() {
-    return s_active_listeners.load(std::memory_order_relaxed) > 0 ||
-           app_state().signal_present.load(std::memory_order_relaxed);
-}
+static std::atomic<uint32_t> s_lag_snaps{0};
 
 void mp3_stream_write_audio(const uint8_t* pcm_bytes, size_t len) {
     if (!s_pcm_ring || !pcm_bytes || len == 0) return;
-    if (!should_encode_now()) return;
+
+    // Align to whole 4-byte stereo frames; always keep the ring warm (takes ~15 us = 0.07% CPU!)
+    len &= ~(PCM_FRAME_BYTES - 1);
+    if (len == 0) return;
 
     uint64_t w = s_pcm_write_pos.load(std::memory_order_relaxed);
-    uint64_t r = s_pcm_read_pos.load(std::memory_order_acquire);
-    uint64_t used = (w >= r) ? (w - r) : 0;
-
-    // Never block USB capture: if PCM ring is full, drop this write cleanly
-    if (used + len > PCM_RING_BYTES) {
-        return;
-    }
-
     size_t idx = static_cast<size_t>(w % PCM_RING_BYTES);
     size_t first = std::min(len, PCM_RING_BYTES - idx);
     memcpy(s_pcm_ring + idx, pcm_bytes, first);
@@ -72,125 +57,37 @@ void mp3_stream_write_audio(const uint8_t* pcm_bytes, size_t len) {
     s_pcm_write_pos.store(w + len, std::memory_order_release);
 }
 
-static void push_mp3_bytes(const uint8_t* data, size_t len) {
-    if (!s_mp3_ring || !data || len == 0) return;
-    uint64_t w = s_mp3_write_pos.load(std::memory_order_relaxed);
-    size_t idx = static_cast<size_t>(w % MP3_RING_BYTES);
-    size_t first = std::min(len, MP3_RING_BYTES - idx);
-    memcpy(s_mp3_ring + idx, data, first);
-    if (first < len) {
-        memcpy(s_mp3_ring, data + first, len - first);
-    }
-    s_mp3_write_pos.store(w + len, std::memory_order_release);
-}
+static void build_wav_header(uint8_t hdr[44], uint32_t sample_rate, uint16_t channels, uint16_t bits) {
+    // 0x7FFFFF00 (~2.14 GB = ~3.1 hours continuous at 48 kHz stereo) is positive signed int32,
+    // which plays cleanly on Chrome, Google Cast Default Media Receiver, VLC, and FFmpeg!
+    static constexpr uint32_t DATA_SIZE = 0x7FFFFF00U;
+    static constexpr uint32_t RIFF_SIZE = 36U + DATA_SIZE;
+    const uint32_t byte_rate = sample_rate * channels * (bits / 8U);
+    const uint16_t block_align = static_cast<uint16_t>(channels * (bits / 8U));
 
-static void mp3_encoder_task(void*) {
-    shine_config_t cfg{};
-    shine_set_config_mpeg_defaults(&cfg.mpeg);
-    cfg.wave.channels = MP3_CHANNELS;
-    cfg.wave.samplerate = MP3_SAMPLE_RATE;
-    cfg.mpeg.mode = SHINE_JOINT_STEREO;
-    cfg.mpeg.bitrate = MP3_BITRATE_KBPS;
-    cfg.mpeg.quality = 0; // Fixed-point fast path (~3-4 ms per 24 ms frame on 240 MHz ESP32-S3)
+    auto put32 = [&](size_t off, uint32_t v) {
+        hdr[off + 0] = static_cast<uint8_t>(v & 0xFFU);
+        hdr[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFU);
+        hdr[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFU);
+        hdr[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFU);
+    };
+    auto put16 = [&](size_t off, uint16_t v) {
+        hdr[off + 0] = static_cast<uint8_t>(v & 0xFFU);
+        hdr[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFU);
+    };
 
-    shine_t enc = shine_initialise(&cfg);
-    if (!enc) {
-        ESP_LOGE(TAG, "shine_initialise failed!");
-        vTaskDelete(nullptr);
-        return;
-    }
-
-    const int samples_per_pass = shine_samples_per_pass(enc);
-    const size_t pass_bytes = static_cast<size_t>(samples_per_pass) * MP3_CHANNELS * sizeof(int16_t); // 4608 B
-    // Keep hot 4.6 KB input buffer in internal SRAM so shine's filterbank doesn't thrash PSRAM
-    auto* pass_buf = static_cast<int16_t*>(
-        heap_caps_malloc(pass_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-    if (!pass_buf) {
-        pass_buf = static_cast<int16_t*>(
-            heap_caps_malloc(pass_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    }
-
-    ESP_LOGI(TAG, "MP3 encoder ready on core %d (%d Hz, %d ch, %d kbps CBR, %u B/pass)",
-             xPortGetCoreID(), MP3_SAMPLE_RATE, MP3_CHANNELS, MP3_BITRATE_KBPS,
-             static_cast<unsigned>(pass_bytes));
-
-    int64_t stat_start_us = 0;
-    int64_t stat_enc_sum_us = 0;
-    int64_t stat_enc_max_us = 0;
-    uint32_t stat_frames = 0;
-    uint32_t stat_last_tx = 0;
-
-    while (true) {
-        if (!should_encode_now()) {
-            // Drain stale PCM while idle so next needle drop starts clean
-            s_pcm_read_pos.store(s_pcm_write_pos.load(std::memory_order_acquire), std::memory_order_release);
-            stat_start_us = 0;
-            vTaskDelay(pdMS_TO_TICKS(40));
-            continue;
-        }
-
-        uint64_t r = s_pcm_read_pos.load(std::memory_order_relaxed);
-        uint64_t w = s_pcm_write_pos.load(std::memory_order_acquire);
-        if (w < r || (w - r) < pass_bytes) {
-            vTaskDelay(pdMS_TO_TICKS(4));
-            continue;
-        }
-
-        // If encoder fell way behind (e.g. wakeup), jump to latest ~100 ms
-        if ((w - r) > PCM_RING_BYTES - pass_bytes) {
-            r = w - (pass_bytes * 4);
-            r -= (r % 4);
-        }
-
-        size_t idx = static_cast<size_t>(r % PCM_RING_BYTES);
-        size_t first = std::min(pass_bytes, PCM_RING_BYTES - idx);
-        auto* dst = reinterpret_cast<uint8_t*>(pass_buf);
-        memcpy(dst, s_pcm_ring + idx, first);
-        if (first < pass_bytes) {
-            memcpy(dst + first, s_pcm_ring, pass_bytes - first);
-        }
-        s_pcm_read_pos.store(r + pass_bytes, std::memory_order_release);
-
-        const int64_t t0 = esp_timer_get_time();
-        int written = 0;
-        unsigned char* mp3_out = shine_encode_buffer_interleaved(enc, pass_buf, &written);
-        const int64_t enc_us = esp_timer_get_time() - t0;
-
-        if (mp3_out && written > 0) {
-            push_mp3_bytes(mp3_out, static_cast<size_t>(written));
-        }
-
-        // Periodic 10s telemetry so we can verify real-time headroom & Cast TX rate
-        const int64_t now_us = t0 + enc_us;
-        if (stat_start_us == 0) {
-            stat_start_us = now_us;
-            stat_enc_sum_us = 0;
-            stat_enc_max_us = 0;
-            stat_frames = 0;
-            stat_last_tx = s_tx_bytes_total.load(std::memory_order_relaxed);
-        }
-        stat_enc_sum_us += enc_us;
-        if (enc_us > stat_enc_max_us) stat_enc_max_us = enc_us;
-        ++stat_frames;
-        if (now_us - stat_start_us >= 10'000'000LL) {
-            const uint32_t tx_now = s_tx_bytes_total.load(std::memory_order_relaxed);
-            const uint32_t tx_kb = (tx_now - stat_last_tx) / 1024U;
-            const double avg_ms = stat_frames ? (static_cast<double>(stat_enc_sum_us) / (1000.0 * stat_frames)) : 0.0;
-            ESP_LOGI(TAG, "MP3 stats (10s): enc_avg=%.1f ms, enc_max=%.1f ms, frames=%lu, listeners=%d, tx=%lu KB",
-                     avg_ms, static_cast<double>(stat_enc_max_us) / 1000.0,
-                     static_cast<unsigned long>(stat_frames),
-                     s_active_listeners.load(std::memory_order_relaxed),
-                     static_cast<unsigned long>(tx_kb));
-            stat_start_us = now_us;
-            stat_enc_sum_us = 0;
-            stat_enc_max_us = 0;
-            stat_frames = 0;
-            stat_last_tx = tx_now;
-        }
-
-        // Always yield >=1 tick after every 24 ms frame so IDLE/TWDT/WebUI/Display can NEVER starve!
-        vTaskDelay(pdMS_TO_TICKS(1));
-    }
+    memcpy(hdr + 0, "RIFF", 4);
+    put32(4, RIFF_SIZE);
+    memcpy(hdr + 8, "WAVEfmt ", 8);
+    put32(16, 16);            // PCM fmt chunk size
+    put16(20, 1);             // AudioFormat = 1 (Linear PCM)
+    put16(22, channels);
+    put32(24, sample_rate);
+    put32(28, byte_rate);
+    put16(32, block_align);
+    put16(34, bits);
+    memcpy(hdr + 36, "data", 4);
+    put32(40, DATA_SIZE);
 }
 
 struct StreamClient {
@@ -201,6 +98,9 @@ struct StreamClient {
     int64_t last_send_us = 0;
     char req_buf[1536] = {};
     size_t req_len = 0;
+    uint8_t preamble[384] = {};
+    size_t preamble_len = 0;
+    size_t preamble_sent = 0;
 };
 
 static void set_nonblocking(int fd) {
@@ -220,16 +120,18 @@ static void close_client(StreamClient& c) {
     c.header_done = false;
     c.is_head = false;
     c.req_len = 0;
+    c.preamble_len = 0;
+    c.preamble_sent = 0;
 }
 
-static void mp3_http_server_task(void*) {
+static void wav_http_server_task(void*) {
     while (!wifi_portal_is_connected()) {
         vTaskDelay(pdMS_TO_TICKS(250));
     }
 
     int listen_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
     if (listen_fd < 0) {
-        ESP_LOGE(TAG, "Failed to create MP3 HTTP socket (errno=%d)", errno);
+        ESP_LOGE(TAG, "Failed to create WAV HTTP socket (errno=%d)", errno);
         vTaskDelete(nullptr);
         return;
     }
@@ -255,20 +157,18 @@ static void mp3_http_server_task(void*) {
     xSemaphoreTake(app_state().lock, portMAX_DELAY);
     ip_copy = app_state().ip_addr;
     xSemaphoreGive(app_state().lock);
-    ESP_LOGI(TAG, "Direct HTTP MP3 stream listening on http://%s:%u/stream.mp3 (256 kbps CBR)",
+    ESP_LOGI(TAG, "Lossless HTTP WAV stream listening on http://%s:%u/stream.wav (48 kHz / 16-bit stereo PCM)",
              ip_copy.c_str(), MP3_STREAM_PORT);
 
     static const char* kHttpOkHeaders =
         "HTTP/1.1 200 OK\r\n"
-        "Content-Type: audio/mpeg\r\n"
+        "Content-Type: audio/wav\r\n"
         "Accept-Ranges: none\r\n"
         "Cache-Control: no-cache, no-store, must-revalidate\r\n"
         "Pragma: no-cache\r\n"
         "Access-Control-Allow-Origin: *\r\n"
         "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n"
         "Access-Control-Allow-Headers: *\r\n"
-        "icy-name: Turntable\r\n"
-        "icy-br: 256\r\n"
         "Connection: close\r\n\r\n";
 
     static const char* kHttpOptions =
@@ -282,13 +182,12 @@ static void mp3_http_server_task(void*) {
     static const char* kHttp404 =
         "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";
 
-    // Heap/PSRAM storage (NOT stack!) so mp3_http never risks stack overflow
     auto* clients = static_cast<StreamClient*>(
         heap_caps_calloc(MAX_CLIENTS, sizeof(StreamClient), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     auto* tx_chunk = static_cast<uint8_t*>(
-        heap_caps_malloc(3072, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        heap_caps_malloc(TX_CHUNK_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (!clients || !tx_chunk) {
-        ESP_LOGE(TAG, "Out of PSRAM for MP3 HTTP client table!");
+        ESP_LOGE(TAG, "Out of PSRAM for WAV HTTP client table!");
         close(listen_fd);
         vTaskDelete(nullptr);
         return;
@@ -296,10 +195,13 @@ static void mp3_http_server_task(void*) {
     for (int i = 0; i < MAX_CLIENTS; ++i) {
         clients[i].fd = -1;
     }
-    static constexpr size_t TX_CHUNK_SIZE = 3072; // 4 exact 768-byte MP3 frames per write (~96 ms)
+
+    int64_t stat_start_us = 0;
+    uint32_t stat_last_tx = 0;
+    uint32_t stat_last_snaps = 0;
 
     while (true) {
-        // 1. Accept any incoming client connections
+        // 1. Accept incoming Cast / browser / proxy connections
         while (true) {
             sockaddr_in cli_addr{};
             socklen_t cli_len = sizeof(cli_addr);
@@ -315,17 +217,15 @@ static void mp3_http_server_task(void*) {
                 }
             }
             if (slot < 0) {
-                // Evict oldest stalled client so Cast reconnects always succeed
                 slot = 0;
                 close_client(clients[slot]);
             }
-            // Zero in-place in PSRAM (never construct a 1.6 KB temporary StreamClient on the stack!)
             memset(&clients[slot], 0, sizeof(StreamClient));
             clients[slot].fd = cfd;
             clients[slot].last_send_us = esp_timer_get_time();
         }
 
-        // 2. Service HTTP requests & stream MP3 frames to all connected listeners
+        // 2. Service requests & stream lossless PCM WAV frames
         const int64_t now_us = esp_timer_get_time();
         int count = 0;
         bool sent_any = false;
@@ -344,13 +244,12 @@ static void mp3_http_server_task(void*) {
                     c.req_len += static_cast<size_t>(r);
                     c.req_buf[c.req_len] = '\0';
                     if (strstr(c.req_buf, "\r\n\r\n") || c.req_len >= sizeof(c.req_buf) - 1) {
-                        // Extract first request line for clean diagnostic logging
                         char req_line[96] = {};
                         const char* crlf = strstr(c.req_buf, "\r\n");
                         size_t line_len = crlf ? static_cast<size_t>(crlf - c.req_buf) : c.req_len;
                         line_len = std::min(line_len, sizeof(req_line) - 1);
                         memcpy(req_line, c.req_buf, line_len);
-                        ESP_LOGI(TAG, "MP3 HTTP slot %d: %s", i, req_line);
+                        ESP_LOGI(TAG, "WAV HTTP slot %d: %s", i, req_line);
 
                         if (strncmp(c.req_buf, "OPTIONS ", 8) == 0) {
                             send(c.fd, kHttpOptions, strlen(kHttpOptions), 0);
@@ -359,34 +258,42 @@ static void mp3_http_server_task(void*) {
                         }
 
                         c.is_head = (strncmp(c.req_buf, "HEAD ", 5) == 0);
-                        bool ok_path = (strstr(req_line, " /stream.mp3") != nullptr) ||
+                        bool ok_path = (strstr(req_line, " /stream.wav") != nullptr) ||
+                                       (strstr(req_line, " /stream.mp3") != nullptr) ||
+                                       (strstr(req_line, " /stream ") != nullptr) ||
                                        (strstr(req_line, " / ") != nullptr) ||
-                                       (strstr(req_line, " /?") != nullptr) ||
-                                       (strstr(req_line, " /stream ") != nullptr);
+                                       (strstr(req_line, " /?") != nullptr);
                         if (!ok_path) {
                             send(c.fd, kHttp404, strlen(kHttp404), 0);
                             close_client(c);
                             continue;
                         }
-                        if (send(c.fd, kHttpOkHeaders, strlen(kHttpOkHeaders), 0) <= 0) {
-                            close_client(c);
-                            continue;
-                        }
+
+                        const size_t hdr_len = strlen(kHttpOkHeaders);
+                        memcpy(c.preamble, kHttpOkHeaders, hdr_len);
                         if (c.is_head) {
+                            send(c.fd, c.preamble, hdr_len, 0);
                             close_client(c);
                             continue;
                         }
+
+                        // Append 44-byte RIFF/WAVE header immediately after HTTP headers
+                        uint32_t sr = app_state().sample_rate;
+                        if (sr == 0) sr = WAV_SAMPLE_RATE;
+                        build_wav_header(c.preamble + hdr_len, sr, WAV_CHANNELS, WAV_BITS);
+                        c.preamble_len = hdr_len + 44;
+                        c.preamble_sent = 0;
                         c.header_done = true;
                         c.last_send_us = now_us;
 
-                        // Instant 1.5s pre-roll burst (frame-aligned to 768 B) fills Google Cast's jitter buffer fast!
-                        uint64_t w = s_mp3_write_pos.load(std::memory_order_acquire);
-                        uint64_t avail = std::min<uint64_t>(w, MP3_RING_BYTES - MP3_FRAME_BYTES);
+                        // Frame-aligned 0.75s pre-roll fills Chrome & Google Cast jitter buffers immediately
+                        uint64_t w = s_pcm_write_pos.load(std::memory_order_acquire);
+                        uint64_t avail = std::min<uint64_t>(w, PCM_RING_BYTES - 16384);
                         uint64_t back = std::min<uint64_t>(avail, PREROLL_BYTES);
-                        back -= (back % MP3_FRAME_BYTES);
+                        back &= ~(static_cast<uint64_t>(PCM_FRAME_BYTES) - 1);
                         c.read_pos = w - back;
-                        ESP_LOGI(TAG, "MP3 listener streaming (slot %d, pre-roll=%u KB)",
-                                 i, static_cast<unsigned>(back / 1024));
+                        ESP_LOGI(TAG, "WAV listener streaming (slot %d, %lu Hz, pre-roll=%u KB)",
+                                 i, static_cast<unsigned long>(sr), static_cast<unsigned>(back / 1024));
                     }
                 } else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
                     close_client(c);
@@ -397,24 +304,43 @@ static void mp3_http_server_task(void*) {
             }
 
             count++;
-            uint64_t w = s_mp3_write_pos.load(std::memory_order_acquire);
+
+            // Finish sending HTTP + 44-byte WAV preamble reliably before streaming PCM bytes
+            if (c.preamble_sent < c.preamble_len) {
+                int n = send(c.fd, c.preamble + c.preamble_sent, c.preamble_len - c.preamble_sent, 0);
+                if (n > 0) {
+                    c.preamble_sent += static_cast<size_t>(n);
+                    c.last_send_us = now_us;
+                    sent_any = true;
+                } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    if (now_us - c.last_send_us > 10'000'000LL) {
+                        close_client(c);
+                    }
+                } else {
+                    close_client(c);
+                }
+                continue;
+            }
+
+            uint64_t w = s_pcm_write_pos.load(std::memory_order_acquire);
             if (w <= c.read_pos) {
                 continue;
             }
 
-            // If client lagged past ring wrap, snap cleanly back to ~0.75s behind live head on a frame boundary
-            if ((w - c.read_pos) > (MP3_RING_BYTES - MP3_FRAME_BYTES * 2)) {
-                uint64_t snap = MP3_FRAME_BYTES * 30;
+            // If client lagged past 2.7s ring wrap, snap cleanly back to 0.5s behind live head (4-byte aligned)
+            if ((w - c.read_pos) > (PCM_RING_BYTES - 16384)) {
+                uint64_t snap = 96 * 1024;
                 c.read_pos = (w > snap) ? (w - snap) : 0;
-                c.read_pos -= (c.read_pos % MP3_FRAME_BYTES);
+                c.read_pos &= ~(static_cast<uint64_t>(PCM_FRAME_BYTES) - 1);
+                s_lag_snaps.fetch_add(1, std::memory_order_relaxed);
             }
 
             size_t to_send = static_cast<size_t>(std::min<uint64_t>(w - c.read_pos, TX_CHUNK_SIZE));
-            size_t idx = static_cast<size_t>(c.read_pos % MP3_RING_BYTES);
-            size_t first = std::min(to_send, MP3_RING_BYTES - idx);
-            memcpy(tx_chunk, s_mp3_ring + idx, first);
+            size_t idx = static_cast<size_t>(c.read_pos % PCM_RING_BYTES);
+            size_t first = std::min(to_send, PCM_RING_BYTES - idx);
+            memcpy(tx_chunk, s_pcm_ring + idx, first);
             if (first < to_send) {
-                memcpy(tx_chunk + first, s_mp3_ring, to_send - first);
+                memcpy(tx_chunk + first, s_pcm_ring, to_send - first);
             }
 
             int n = send(c.fd, tx_chunk, to_send, 0);
@@ -425,11 +351,11 @@ static void mp3_http_server_task(void*) {
                 sent_any = true;
             } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
                 if (now_us - c.last_send_us > 12'000'000LL) {
-                    ESP_LOGW(TAG, "MP3 listener slot %d stalled >12s; closing", i);
+                    ESP_LOGW(TAG, "WAV listener slot %d stalled >12s; closing", i);
                     close_client(c);
                 }
             } else {
-                ESP_LOGI(TAG, "MP3 listener disconnected (slot %d)", i);
+                ESP_LOGI(TAG, "WAV listener disconnected (slot %d)", i);
                 close_client(c);
             }
         }
@@ -437,29 +363,42 @@ static void mp3_http_server_task(void*) {
         s_active_listeners.store(count, std::memory_order_relaxed);
         app_state().mp3_listeners.store(count, std::memory_order_relaxed);
 
-        vTaskDelay(pdMS_TO_TICKS(sent_any ? 8 : 20));
+        // Periodic 10-second streaming telemetry while any listener is connected
+        if (count > 0) {
+            if (stat_start_us == 0) {
+                stat_start_us = now_us;
+                stat_last_tx = s_tx_bytes_total.load(std::memory_order_relaxed);
+                stat_last_snaps = s_lag_snaps.load(std::memory_order_relaxed);
+            } else if (now_us - stat_start_us >= 10'000'000LL) {
+                const uint32_t tx_now = s_tx_bytes_total.load(std::memory_order_relaxed);
+                const uint32_t snaps_now = s_lag_snaps.load(std::memory_order_relaxed);
+                const double elapsed_s = static_cast<double>(now_us - stat_start_us) / 1'000'000.0;
+                const double kbps = static_cast<double>(tx_now - stat_last_tx) / (1024.0 * elapsed_s);
+                ESP_LOGI(TAG, "WAV stats (10s): listeners=%d, rate=%.1f KB/s, snaps=%lu",
+                         count, kbps, static_cast<unsigned long>(snaps_now - stat_last_snaps));
+                stat_start_us = now_us;
+                stat_last_tx = tx_now;
+                stat_last_snaps = snaps_now;
+            }
+        } else {
+            stat_start_us = 0;
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(sent_any ? 5 : 15));
     }
 }
 
 void mp3_stream_init() {
     s_pcm_ring = static_cast<uint8_t*>(
         heap_caps_calloc(1, PCM_RING_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    s_mp3_ring = static_cast<uint8_t*>(
-        heap_caps_calloc(1, MP3_RING_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!s_pcm_ring || !s_mp3_ring) {
-        ESP_LOGE(TAG, "Out of PSRAM allocating MP3 stream rings!");
+    if (!s_pcm_ring) {
+        ESP_LOGE(TAG, "Out of PSRAM allocating 512 KB WAV ring!");
         return;
     }
 
-    // Encoder on Core 0 at Priority 2 (BELOW Wi-Fi 23, LWIP 18, mp3_http 5, WebUI 4, and completely OFF
-    // Core 1 so USB capture & 1.9" ST7789 display can NEVER starve or freeze!). Fast 8 KB internal SRAM
-    // stack keeps shine's hot filterbank & quantization arrays out of slow PSRAM.
-    if (xTaskCreatePinnedToCore(mp3_encoder_task, "mp3_enc", 8192, nullptr, 2, nullptr, 0) != pdPASS) {
-        xTaskCreatePinnedToCoreWithCaps(
-            mp3_encoder_task, "mp3_enc", 12288, nullptr, 2, nullptr, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    }
+    // Single ultra-lightweight HTTP server task on Core 0 (0% encoder CPU, PSRAM stack -> 0 internal DRAM!)
     if (xTaskCreatePinnedToCoreWithCaps(
-            mp3_http_server_task, "mp3_http", 8192, nullptr, 5, nullptr, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
-        xTaskCreatePinnedToCore(mp3_http_server_task, "mp3_http", 8192, nullptr, 5, nullptr, 0);
+            wav_http_server_task, "wav_http", 8192, nullptr, 5, nullptr, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        xTaskCreatePinnedToCore(wav_http_server_task, "wav_http", 8192, nullptr, 5, nullptr, 0);
     }
 }

@@ -84,8 +84,8 @@ extern "C" void app_main(void) {
     // 4. Port 80 Web UI + Captive Portal + OTA uploader
     web_ui_init();
 
-    // 5. Direct Sendspin source@v1 server on :8928 + Direct HTTP MP3 Cast stream on :8080/stream.mp3
-    sendspin_service_init();
+    // 5. Direct Lossless HTTP WAV Cast stream on :8080/stream.wav (zero encoder CPU!)
+    //    Sendspin is intentionally disabled to free +30 KB internal DRAM & stop MA from hijacking speakers.
     mp3_stream_init();
 
     // 6. Optional Unraid Shazam clip client + album art fetcher + HA trigger

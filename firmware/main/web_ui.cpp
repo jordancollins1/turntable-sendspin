@@ -75,7 +75,7 @@ button.danger{background:#472222;color:#ffb4ae;border:1px solid #6b2f2f}
     <h2>Live Status</h2>
     <div class="row"><span>USB Preamp</span><strong id="st-usb">—</strong></div>
     <div class="row"><span>Sendspin</span><strong id="st-ss">—</strong></div>
-    <div class="row"><span>Direct MP3 Cast</span><strong id="st-mp3">—</strong></div>
+    <div class="row"><span>Lossless WAV Cast</span><strong id="st-mp3">—</strong></div>
     <div class="row"><span>Line Sense</span><strong id="st-sig">—</strong></div>
     <div class="row"><span>Audio Level</span><strong id="st-db">-96 dBFS</strong></div>
     <div class="vu-wrap"><div class="vu-bar" id="vu"></div></div>
@@ -202,9 +202,9 @@ async function pollStatus(){
     const r=await fetch('/api/status');const s=await r.json();
     $('hdr-status').textContent=s.ap_mode?('Setup AP: '+s.ap_ssid):(s.wifi_connected?s.ip_addr:'Wi-Fi connecting');
     $('st-usb').textContent=s.usb_connected?(s.usb_product+' ('+(s.sample_rate/1000)+'kHz)'):'Not detected';
-    $('st-ss').textContent=s.sendspin_streaming?'Streaming to MA':(s.sendspin_connected?(s.sendspin_paired?'Paired & Ready':'Connected (Unpaired)'):'Waiting for MA');
+    $('st-ss').textContent=s.sendspin_started?(s.sendspin_streaming?'Streaming to MA':(s.sendspin_connected?(s.sendspin_paired?'Paired & Ready':'Connected (Unpaired)'):'Waiting for MA')):'Disabled (Direct Cast Mode)';
     if(s.mp3_stream_url){
-      $('st-mp3').innerHTML='<a href="'+s.mp3_stream_url+'" target="_blank" style="color:var(--gold);text-decoration:none">'+(s.mp3_listeners>0?('Casting ('+s.mp3_listeners+' active)'):'Ready (:8080/stream.mp3)')+'</a>';
+      $('st-mp3').innerHTML='<a href="'+s.mp3_stream_url+'" target="_blank" style="color:var(--gold);text-decoration:none">'+(s.mp3_listeners>0?('Casting ('+s.mp3_listeners+' active)'):'Ready (:8080/stream.wav)')+'</a>';
     }else{$('st-mp3').textContent='Waiting for Wi-Fi';}
     $('st-sig').textContent=s.signal_present?'ACTIVE (Playing)':'Idle';
     $('st-db').textContent=s.rms_dbfs.toFixed(1)+' dBFS';
@@ -371,7 +371,8 @@ static esp_err_t handle_status(httpd_req_t* req) {
 
     xSemaphoreTake(st.lock, portMAX_DELAY);
     doc["ip_addr"] = st.ip_addr;
-    doc["mp3_stream_url"] = st.ip_addr.empty() ? "" : ("http://" + st.ip_addr + ":8080/stream.mp3");
+    doc["mp3_stream_url"] = st.ip_addr.empty() ? "" : ("http://" + st.ip_addr + ":8080/stream.wav");
+    doc["stream_url"] = st.ip_addr.empty() ? "" : ("http://" + st.ip_addr + ":8080/stream.wav");
     doc["ap_ssid"] = st.ap_ssid;
     doc["usb_product"] = st.usb_product;
     doc["sample_rate"] = st.sample_rate;

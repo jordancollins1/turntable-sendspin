@@ -116,21 +116,11 @@ void wifi_portal_update_mdns(const std::string& host, const std::string& friendl
 
     if (!first_init) {
         mdns_service_remove("_http", "_tcp");
-        mdns_service_remove("_sendspin", "_tcp");
     }
     mdns_service_add(friendly_name.c_str(), "_http", "_tcp", 80, nullptr, 0);
-
-    mdns_txt_item_t txt[] = {
-        {"path", "/sendspin"},
-        {"name", friendly_name.c_str()},
-    };
-    esp_err_t err = mdns_service_add(friendly_name.c_str(), "_sendspin", "_tcp", sendspin_port, txt, 2);
-    if (err == ESP_OK) {
-        ESP_LOGI(TAG, "mDNS advertising %s.local and _sendspin._tcp:%u (name='%s')",
-                 host.c_str(), sendspin_port, friendly_name.c_str());
-    } else {
-        ESP_LOGW(TAG, "mDNS _sendspin._tcp add failed: %s", esp_err_to_name(err));
-    }
+    (void)sendspin_port;
+    ESP_LOGI(TAG, "mDNS advertising %s.local (HTTP :80 & Lossless WAV :8080, name='%s')",
+             host.c_str(), friendly_name.c_str());
 }
 
 void wifi_portal_start_ap() {

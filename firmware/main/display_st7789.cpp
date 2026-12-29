@@ -187,7 +187,7 @@ static void lv_disp_flush_cb(lv_display_t* disp, const lv_area_t* area, uint8_t*
             s_panel, area->x1, area->y1, area->x2 + 1, area->y2 + 1, px_map);
         if (err == ESP_OK) {
             // Wait until SPI DMA finishes reading px_map so LVGL never overwrites an active transfer!
-            xSemaphoreTake(s_dma_done_sem, pdMS_TO_TICKS(100));
+            xSemaphoreTake(s_dma_done_sem, pdMS_TO_TICKS(250));
         }
     }
     lv_display_flush_ready(disp);
