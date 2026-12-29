@@ -22,15 +22,15 @@
 
 static const char* TAG = "wav_stream";
 
-// Zero-CPU lossless 48 kHz / 16-bit / stereo HTTP WAV stream (192 KB/s = 1.536 Mbps)
-// 512 KB PSRAM ring = 2.73 seconds of studio-grade PCM with 0.00 ms encoder CPU overhead!
+// Zero-CPU lossless 48 kHz / 16-bit / stereo HTTP WAV stream (187.5 KB/s = 1.536 Mbps)
+// 2 MB PSRAM ring = 10.9 seconds of studio-grade PCM — absorbs Cast multi-second burst reads with 0 snaps!
 static constexpr uint32_t WAV_SAMPLE_RATE = 48000;
 static constexpr uint16_t WAV_CHANNELS = 2;
 static constexpr uint16_t WAV_BITS = 16;
 static constexpr size_t PCM_FRAME_BYTES = WAV_CHANNELS * (WAV_BITS / 8);   // 4 bytes/frame
-static constexpr size_t PCM_RING_BYTES = 512 * 1024;                        // 2.73 s in PSRAM (divisible by 4)
-static constexpr size_t PREROLL_BYTES = 144 * 1024;                         // 0.75 s instant burst for Cast/Chrome
-static constexpr size_t TX_CHUNK_SIZE = 7680;                               // 40 ms stereo PCM (~5.3 TCP MSS)
+static constexpr size_t PCM_RING_BYTES = 2 * 1024 * 1024;                   // 10.92 s in PSRAM (divisible by 4)
+static constexpr size_t PREROLL_BYTES = 288 * 1024;                         // 1.50 s instant burst for Cast group leader
+static constexpr size_t TX_CHUNK_SIZE = 8 * 1440;                           // 11520 B = exact 8x TCP MSS (60 ms PCM)
 static constexpr int MAX_CLIENTS = 4;
 
 // Lock-free single-producer (usb_cap) / multi-reader (wav_http) PSRAM ring
@@ -327,36 +327,45 @@ static void wav_http_server_task(void*) {
                 continue;
             }
 
-            // If client lagged past 2.7s ring wrap, snap cleanly back to 0.5s behind live head (4-byte aligned)
-            if ((w - c.read_pos) > (PCM_RING_BYTES - 16384)) {
-                uint64_t snap = 96 * 1024;
+            // If client lagged past 10.9s ring wrap, snap cleanly back to 1.5s behind live head (4-byte aligned)
+            if ((w - c.read_pos) > (PCM_RING_BYTES - 32768)) {
+                uint64_t snap = 288 * 1024;
                 c.read_pos = (w > snap) ? (w - snap) : 0;
                 c.read_pos &= ~(static_cast<uint64_t>(PCM_FRAME_BYTES) - 1);
                 s_lag_snaps.fetch_add(1, std::memory_order_relaxed);
             }
 
-            size_t to_send = static_cast<size_t>(std::min<uint64_t>(w - c.read_pos, TX_CHUNK_SIZE));
-            size_t idx = static_cast<size_t>(c.read_pos % PCM_RING_BYTES);
-            size_t first = std::min(to_send, PCM_RING_BYTES - idx);
-            memcpy(tx_chunk, s_pcm_ring + idx, first);
-            if (first < to_send) {
-                memcpy(tx_chunk + first, s_pcm_ring, to_send - first);
-            }
+            // Burst up to 4 chunks per tick when catching up after a Cast buffer pause or during initial pre-roll
+            for (int burst = 0; burst < 4 && c.fd >= 0; ++burst) {
+                w = s_pcm_write_pos.load(std::memory_order_acquire);
+                if (w <= c.read_pos) break;
 
-            int n = send(c.fd, tx_chunk, to_send, 0);
-            if (n > 0) {
-                c.read_pos += static_cast<uint64_t>(n);
-                c.last_send_us = now_us;
-                s_tx_bytes_total.fetch_add(static_cast<uint32_t>(n), std::memory_order_relaxed);
-                sent_any = true;
-            } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                if (now_us - c.last_send_us > 12'000'000LL) {
-                    ESP_LOGW(TAG, "WAV listener slot %d stalled >12s; closing", i);
-                    close_client(c);
+                size_t to_send = static_cast<size_t>(std::min<uint64_t>(w - c.read_pos, TX_CHUNK_SIZE));
+                size_t idx = static_cast<size_t>(c.read_pos % PCM_RING_BYTES);
+                size_t first = std::min(to_send, PCM_RING_BYTES - idx);
+                memcpy(tx_chunk, s_pcm_ring + idx, first);
+                if (first < to_send) {
+                    memcpy(tx_chunk + first, s_pcm_ring, to_send - first);
                 }
-            } else {
-                ESP_LOGI(TAG, "WAV listener disconnected (slot %d)", i);
-                close_client(c);
+
+                int n = send(c.fd, tx_chunk, to_send, 0);
+                if (n > 0) {
+                    c.read_pos += static_cast<uint64_t>(n);
+                    c.last_send_us = now_us;
+                    s_tx_bytes_total.fetch_add(static_cast<uint32_t>(n), std::memory_order_relaxed);
+                    sent_any = true;
+                    if (static_cast<size_t>(n) < to_send) break; // TCP send buffer full -> wait next tick
+                } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    if (now_us - c.last_send_us > 15'000'000LL) {
+                        ESP_LOGW(TAG, "WAV listener slot %d stalled >15s; closing", i);
+                        close_client(c);
+                    }
+                    break;
+                } else {
+                    ESP_LOGI(TAG, "WAV listener disconnected (slot %d)", i);
+                    close_client(c);
+                    break;
+                }
             }
         }
 

@@ -343,6 +343,11 @@ static esp_err_t handle_index(httpd_req_t* req) {
     return httpd_resp_send(req, INDEX_HTML, HTTPD_RESP_USE_STRLEN);
 }
 
+static esp_err_t handle_favicon(httpd_req_t* req) {
+    httpd_resp_set_status(req, "204 No Content");
+    return httpd_resp_send(req, nullptr, 0);
+}
+
 static esp_err_t handle_captive_redirect(httpd_req_t* req) {
     httpd_resp_set_status(req, "302 Found");
     httpd_resp_set_hdr(req, "Location", "http://192.168.4.1/");
@@ -636,6 +641,7 @@ void web_ui_init() {
     };
 
     reg("/", HTTP_GET, handle_index);
+    reg("/favicon.ico", HTTP_GET, handle_favicon);
     reg("/generate_204", HTTP_GET, handle_captive_redirect);
     reg("/hotspot-detect.html", HTTP_GET, handle_captive_redirect);
     reg("/connecttest.txt", HTTP_GET, handle_captive_redirect);
