@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
-"""Lightweight Shazam & cover-art sidecar for the ESP32-S3 Turntable Controller.
+"""Shazam, HD Cover Art, Live 256k MP3 Cast Relay & Custom Nest Hub Receiver.
 
-Live audio NEVER passes through Unraid — the ESP32-S3 streams directly to
-Home Assistant / Music Assistant via Sendspin (`source@v1`).
-
-This service handles on-demand 8-second WAV clips POSTed by the ESP32:
-  1. Runs free ShazamIO (no API key required) to identify the vinyl track
-  2. Downloads & converts cover art to a crisp 160x160 baseline JPEG for the ST7789
-  3. Mirrors now-playing metadata & art to Home Assistant (`sensor.turntable_now_playing`)
+Architecture:
+  1. ESP32-S3 captures lossless 48 kHz / 16-bit stereo USB audio (0% encoder CPU)
+     and serves http://192.168.1.53:8080/stream.wav over LAN.
+  2. This Unraid sidecar (on wired Gigabit Ethernet) transcodes that WAV on-demand
+     into crisp 256 kbps CBR MP3 (32 KB/s — 6x lighter than WAV!) at /stream.mp3
+     so Google Cast speaker groups (`All Speakers`) have a deep jitter buffer and
+     never oscillate buffering -> playing -> buffering.
+  3. Handles 5-second WAV clips POSTed by the ESP32 via free ShazamIO, caches both
+     160x160 baseline JPEG (for ESP32 ST7789) and 600x600 HD JPEG (for Nest Hub / Kiosk),
+     and mirrors metadata to Home Assistant (`sensor.turntable_now_playing`).
+  4. Serves a zero-dip Custom Google Cast Web Receiver UI at /cast (CAF v3) that
+     live-updates Nest Hub song title/artist/HD art every 4s without reloading audio!
 """
 
 from __future__ import annotations
 
 import asyncio
+from collections import deque
+import contextlib
 import html
 import io
 import logging
@@ -22,7 +29,7 @@ from typing import Any
 
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from PIL import Image
 from shazamio import Shazam
 import uvicorn
@@ -44,9 +51,18 @@ class Settings:
     ha_sensor = os.getenv("HA_SENSOR", "sensor.turntable_now_playing")
     art_size = int(os.getenv("ART_SIZE", "160"))
 
+    # Live MP3 relay pulling lossless 48 kHz WAV from the ESP32-S3 on demand
+    esp32_stream_url = os.getenv("ESP32_STREAM_URL", "http://192.168.1.53:8080/stream.wav").strip()
+    mp3_bitrate = os.getenv("MP3_BITRATE", "256k").strip()
+
+    # Optional Custom Cast Receiver launcher (used once user registers Cast App ID)
+    cast_app_id = os.getenv("CAST_APP_ID", "").strip()
+    cast_group_name = os.getenv("CAST_GROUP_NAME", "All Speakers").strip()
+    cast_public_url = os.getenv("CAST_PUBLIC_URL", "").rstrip("/")
+
 
 settings = Settings()
-app = FastAPI(title=f"{settings.name} Shazam Helper")
+app = FastAPI(title=f"{settings.name} Vinyl Helper & MP3 Cast Relay")
 
 shazam_client = Shazam()
 now_playing: dict[str, Any] = {
@@ -58,7 +74,162 @@ now_playing: dict[str, Any] = {
     "source": "idle",
 }
 cached_art_jpeg: bytes = b""
+cached_art_hq_jpeg: bytes = b""
 recognize_lock = asyncio.Lock()
+
+
+# =============================================================================
+# On-Demand Shared LAME 256 kbps CBR MP3 Relay (ESP32 WAV -> 32 KB/s Cast MP3)
+# =============================================================================
+class Mp3RelayHub:
+    """Single shared ffmpeg transcoder fanning out to any number of Cast/browser clients."""
+
+    FRAME_BYTES = 768       # Exact 256 kbps @ 48 kHz MPEG-1 Layer III frame size (24 ms)
+    PREROLL_CHUNKS = 24     # ~1.5s instant pre-roll burst (24 * 2048 B = 48 KB)
+    IDLE_STOP_SEC = 8.0
+
+    def __init__(self) -> None:
+        self._clients: set[asyncio.Queue[bytes]] = set()
+        self._history: deque[bytes] = deque(maxlen=40)  # ~2.5s rolling MP3 history
+        self._proc: asyncio.subprocess.Process | None = None
+        self._pump_task: asyncio.Task[None] | None = None
+        self._stop_timer: asyncio.Task[None] | None = None
+        self._lock = asyncio.Lock()
+
+    @property
+    def listener_count(self) -> int:
+        return len(self._clients)
+
+    async def subscribe(self) -> asyncio.Queue[bytes]:
+        q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=96)
+        async with self._lock:
+            if self._stop_timer and not self._stop_timer.done():
+                self._stop_timer.cancel()
+                self._stop_timer = None
+            # Seed with frame-aligned recent pre-roll so Google Cast starts cleanly
+            hist = list(self._history)[-self.PREROLL_CHUNKS :]
+            for chunk in hist:
+                with contextlib.suppress(asyncio.QueueFull):
+                    q.put_nowait(chunk)
+            self._clients.add(q)
+            if self._pump_task is None or self._pump_task.done():
+                self._pump_task = asyncio.create_task(self._run_ffmpeg())
+            log.info("MP3 relay listener connected (active=%d)", len(self._clients))
+        return q
+
+    async def unsubscribe(self, q: asyncio.Queue[bytes]) -> None:
+        async with self._lock:
+            self._clients.discard(q)
+            log.info("MP3 relay listener disconnected (active=%d)", len(self._clients))
+            if not self._clients and (self._stop_timer is None or self._stop_timer.done()):
+                self._stop_timer = asyncio.create_task(self._delayed_stop())
+
+    async def _delayed_stop(self) -> None:
+        try:
+            await asyncio.sleep(self.IDLE_STOP_SEC)
+        except asyncio.CancelledError:
+            return
+        async with self._lock:
+            if self._clients:
+                return
+            await self._kill_ffmpeg()
+            self._history.clear()
+
+    async def _kill_ffmpeg(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc and proc.returncode is None:
+            log.info("Stopping idle ffmpeg MP3 transcoder")
+            with contextlib.suppress(ProcessLookupError):
+                proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+
+    async def _drain_stderr(self, stream: asyncio.StreamReader) -> None:
+        try:
+            while True:
+                line = await stream.readline()
+                if not line:
+                    break
+                text = line.decode("utf-8", errors="replace").strip()
+                if text:
+                    log.warning("ffmpeg: %s", text[:300])
+        except asyncio.CancelledError:
+            pass
+
+    async def _run_ffmpeg(self) -> None:
+        cmd = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel", "warning",
+            "-probesize", "32768",
+            "-analyzeduration", "500000",
+            "-fflags", "+nobuffer",
+            "-flags", "low_delay",
+            "-reconnect", "1",
+            "-reconnect_streamed", "1",
+            "-reconnect_delay_max", "2",
+            "-i", settings.esp32_stream_url,
+            "-vn",
+            "-c:a", "libmp3lame",
+            "-b:a", settings.mp3_bitrate,
+            "-ar", "48000",
+            "-ac", "2",
+            "-write_xing", "0",
+            "-id3v2_version", "0",
+            "-f", "mp3",
+            "pipe:1",
+        ]
+        while self._clients:
+            log.info("Starting ffmpeg MP3 relay: %s -> %s CBR MP3", settings.esp32_stream_url, settings.mp3_bitrate)
+            stderr_task: asyncio.Task[None] | None = None
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                self._proc = proc
+                assert proc.stdout is not None
+                if proc.stderr is not None:
+                    stderr_task = asyncio.create_task(self._drain_stderr(proc.stderr))
+                # Read exact multiples of 768 B (3 frames = 2304 B = 72 ms) so pre-roll starts on MP3 sync!
+                chunk_size = self.FRAME_BYTES * 3
+                buf = bytearray()
+                while self._clients:
+                    data = await proc.stdout.read(chunk_size)
+                    if not data:
+                        break
+                    buf.extend(data)
+                    while len(buf) >= chunk_size:
+                        out = bytes(buf[:chunk_size])
+                        del buf[:chunk_size]
+                        self._history.append(out)
+                        for q in list(self._clients):
+                            if q.full():
+                                with contextlib.suppress(asyncio.QueueEmpty):
+                                    q.get_nowait()
+                            with contextlib.suppress(asyncio.QueueFull):
+                                q.put_nowait(out)
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                log.warning("ffmpeg MP3 relay error: %s", exc)
+            finally:
+                await self._kill_ffmpeg()
+                if stderr_task and not stderr_task.done():
+                    stderr_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await stderr_task
+
+            if self._clients:
+                await asyncio.sleep(1.0)
+
+
+mp3_hub = Mp3RelayHub()
 
 
 def small_art_url(url: str, size: int = 170) -> str:
@@ -86,25 +257,30 @@ def parse_shazam(result: dict[str, Any] | None) -> dict[str, str] | None:
     }
 
 
-async def fetch_baseline_jpeg(url: str) -> bytes:
-    """Download cover art and convert to a baseline RGB JPEG sized for the ST7789."""
+async def fetch_art_variants(url: str) -> tuple[bytes, bytes]:
+    """Download cover art and generate both 160x160 (ESP32) and 600x600 (Nest Hub/Kiosk) baseline JPEGs."""
     if not url:
-        return b""
-    target_url = small_art_url(url, size=max(settings.art_size * 2, 320))
+        return b"", b""
+    target_url = small_art_url(url, size=600)
     try:
         async with httpx.AsyncClient(timeout=8, follow_redirects=True) as client:
             resp = await client.get(target_url)
             resp.raise_for_status()
             raw = resp.content
-        img = Image.open(io.BytesIO(raw)).convert("RGB")
-        img = img.resize((settings.art_size, settings.art_size), Image.Resampling.LANCZOS)
-        out = io.BytesIO()
-        # progressive=False ensures esp_jpeg decodes it cleanly every time
-        img.save(out, format="JPEG", quality=82, progressive=False, optimize=True)
-        return out.getvalue()
+        src = Image.open(io.BytesIO(raw)).convert("RGB")
+
+        img_small = src.resize((settings.art_size, settings.art_size), Image.Resampling.LANCZOS)
+        out_small = io.BytesIO()
+        img_small.save(out_small, format="JPEG", quality=82, progressive=False, optimize=True)
+
+        img_hq = src.resize((600, 600), Image.Resampling.LANCZOS)
+        out_hq = io.BytesIO()
+        img_hq.save(out_hq, format="JPEG", quality=88, progressive=False, optimize=True)
+
+        return out_small.getvalue(), out_hq.getvalue()
     except Exception as exc:
         log.warning("Failed to fetch/resize cover art (%s): %s", target_url, exc)
-        return b""
+        return b"", b""
 
 
 async def publish_to_ha() -> None:
@@ -136,15 +312,90 @@ async def publish_to_ha() -> None:
         log.warning("Could not publish %s to Home Assistant: %s", settings.ha_sensor, exc)
 
 
+def cors_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
+    hdrs = {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS, POST, DELETE",
+        "Access-Control-Allow-Headers": "*",
+    }
+    if extra:
+        hdrs.update(extra)
+    return hdrs
+
+
+@app.options("/{full_path:path}")
+async def handle_options(full_path: str) -> Response:
+    return Response(status_code=204, headers=cors_headers({"Access-Control-Max-Age": "86400"}))
+
+
 @app.get("/health")
 @app.get("/api/status")
 async def health() -> JSONResponse:
-    return JSONResponse({"ok": True, "now_playing": now_playing})
+    return JSONResponse(
+        {
+            "ok": True,
+            "now_playing": {**now_playing, "has_art": bool(cached_art_jpeg)},
+            "mp3_listeners": mp3_hub.listener_count,
+            "esp32_stream_url": settings.esp32_stream_url,
+            "mp3_bitrate": settings.mp3_bitrate,
+        },
+        headers=cors_headers({"Cache-Control": "no-store"}),
+    )
+
+
+@app.head("/stream.mp3")
+async def stream_mp3_head() -> Response:
+    return Response(
+        status_code=200,
+        media_type="audio/mpeg",
+        headers=cors_headers(
+            {
+                "Accept-Ranges": "none",
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+                "icy-name": settings.name,
+                "icy-br": settings.mp3_bitrate.rstrip("kK"),
+            }
+        ),
+    )
+
+
+@app.get("/stream.mp3")
+async def stream_mp3(request: Request) -> StreamingResponse:
+    q = await mp3_hub.subscribe()
+
+    async def audio_gen():
+        try:
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    chunk = await asyncio.wait_for(q.get(), timeout=5.0)
+                    yield chunk
+                except asyncio.TimeoutError:
+                    continue
+        finally:
+            await mp3_hub.unsubscribe(q)
+
+    return StreamingResponse(
+        audio_gen(),
+        media_type="audio/mpeg",
+        headers=cors_headers(
+            {
+                "Accept-Ranges": "none",
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+                "X-Accel-Buffering": "no",
+                "icy-name": settings.name,
+                "icy-br": settings.mp3_bitrate.rstrip("kK"),
+            }
+        ),
+    )
 
 
 @app.post("/api/recognize-clip")
 async def recognize_clip(request: Request) -> JSONResponse:
-    global cached_art_jpeg
+    global cached_art_jpeg, cached_art_hq_jpeg
     wav_bytes = await request.body()
     if len(wav_bytes) < 32000:
         return JSONResponse({"ok": False, "error": "Clip too short"}, status_code=400)
@@ -159,9 +410,10 @@ async def recognize_clip(request: Request) -> JSONResponse:
 
             art_changed = match["art_url"] != now_playing["art_url"]
             if art_changed and match["art_url"]:
-                jpeg = await fetch_baseline_jpeg(match["art_url"])
-                if jpeg:
-                    cached_art_jpeg = jpeg
+                small_jpg, hq_jpg = await fetch_art_variants(match["art_url"])
+                if small_jpg:
+                    cached_art_jpeg = small_jpg
+                    cached_art_hq_jpeg = hq_jpg or small_jpg
                     now_playing["art_version"] += 1
 
             now_playing.update({**match, "source": "Shazam"})
@@ -185,15 +437,24 @@ async def recognize_clip(request: Request) -> JSONResponse:
 
 
 @app.get("/api/art/current.jpg")
+@app.get("/api/art")
 async def current_art() -> Response:
     if not cached_art_jpeg:
-        return Response(status_code=404)
-    return Response(content=cached_art_jpeg, media_type="image/jpeg")
+        return Response(status_code=404, headers=cors_headers())
+    return Response(content=cached_art_jpeg, media_type="image/jpeg", headers=cors_headers({"Cache-Control": "no-cache"}))
+
+
+@app.get("/api/art/hq.jpg")
+async def current_art_hq() -> Response:
+    data = cached_art_hq_jpeg or cached_art_jpeg
+    if not data:
+        return Response(status_code=404, headers=cors_headers())
+    return Response(content=data, media_type="image/jpeg", headers=cors_headers({"Cache-Control": "no-cache"}))
 
 
 @app.post("/api/metadata")
 async def set_manual_metadata(payload: dict[str, Any]) -> JSONResponse:
-    global cached_art_jpeg
+    global cached_art_jpeg, cached_art_hq_jpeg
     now_playing.update(
         {
             "title": str(payload.get("title", "")).strip(),
@@ -204,17 +465,173 @@ async def set_manual_metadata(payload: dict[str, Any]) -> JSONResponse:
         }
     )
     cached_art_jpeg = b""
+    cached_art_hq_jpeg = b""
     await publish_to_ha()
     return JSONResponse({"ok": True, "now_playing": now_playing})
 
 
 @app.delete("/api/metadata")
 async def clear_metadata() -> JSONResponse:
-    global cached_art_jpeg
+    global cached_art_jpeg, cached_art_hq_jpeg
     now_playing.update({"title": "", "artist": "", "album": "", "art_url": "", "source": "idle"})
     cached_art_jpeg = b""
+    cached_art_hq_jpeg = b""
     await publish_to_ha()
     return JSONResponse({"ok": True, "now_playing": now_playing})
+
+
+# =============================================================================
+# Optional Custom Cast Launcher (/api/cast/start & /api/cast/stop via pychromecast)
+# =============================================================================
+def _cast_launch_sync(action: str, group_name: str) -> dict[str, Any]:
+    import time
+    import pychromecast
+
+    chromecasts, browser = pychromecast.get_listed_chromecasts(friendly_names=[group_name], discovery_timeout=8)
+    try:
+        if not chromecasts:
+            return {"ok": False, "error": f"Cast group '{group_name}' not found (ensure container uses host networking)"}
+        cast = chromecasts[0]
+        cast.wait(timeout=8)
+        if action == "stop":
+            cast.quit_app()
+            return {"ok": True, "action": "stop", "group": group_name}
+
+        if not settings.cast_app_id or not settings.cast_public_url:
+            return {"ok": False, "error": "Set CAST_APP_ID and CAST_PUBLIC_URL env vars first"}
+
+        cast.start_app(settings.cast_app_id)
+        deadline = time.monotonic() + 6.0
+        while cast.app_id != settings.cast_app_id and time.monotonic() < deadline:
+            time.sleep(0.2)
+        mc = cast.media_controller
+        mc.play_media(
+            f"{settings.cast_public_url}/stream.mp3",
+            "audio/mpeg",
+            title=now_playing.get("title") or "Vinyl Turntable",
+            stream_type="LIVE",
+        )
+        mc.block_until_active(timeout=8)
+        return {"ok": True, "action": "start", "group": group_name, "app_id": settings.cast_app_id}
+    finally:
+        pychromecast.discovery.stop_discovery(browser)
+
+
+@app.post("/api/cast/start")
+async def api_cast_start(group: str | None = None) -> JSONResponse:
+    target = (group or settings.cast_group_name).strip()
+    res = await asyncio.to_thread(_cast_launch_sync, "start", target)
+    return JSONResponse(res, status_code=200 if res.get("ok") else 500)
+
+
+@app.post("/api/cast/stop")
+async def api_cast_stop(group: str | None = None) -> JSONResponse:
+    target = (group or settings.cast_group_name).strip()
+    res = await asyncio.to_thread(_cast_launch_sync, "stop", target)
+    return JSONResponse(res, status_code=200 if res.get("ok") else 500)
+
+
+# =============================================================================
+# Custom Google Cast Web Receiver (CAF v3) — Zero-Dip Live Nest Hub Vinyl UI!
+# =============================================================================
+@app.get("/cast", response_class=HTMLResponse)
+async def cast_receiver() -> str:
+    return """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Vinyl Turntable Cast Receiver</title>
+<script src="https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{width:100%;height:100%;overflow:hidden;background:#0d0e12;color:#f6f4ef;font-family:system-ui,-apple-system,'Google Sans',Roboto,sans-serif}
+  #bg{position:fixed;inset:-40px;background-size:cover;background-position:center;filter:blur(48px) saturate(1.4) brightness(.38);transform:scale(1.1);transition:background-image .8s ease,opacity .8s ease;opacity:0}
+  .scrim{position:fixed;inset:0;background:radial-gradient(circle at 30% 50%,rgba(14,15,20,.25),rgba(10,11,15,.85))}
+  .stage{position:relative;z-index:2;display:flex;align-items:center;gap:48px;height:100%;padding:48px 56px}
+  .art-wrap{position:relative;width:340px;height:340px;flex-shrink:0}
+  .disc{position:absolute;top:14px;right:-44px;width:312px;height:312px;border-radius:50%;background:radial-gradient(circle,#16171c 0 18%,#e8b655 19% 30%,#111217 31% 100%);box-shadow:0 18px 45px rgba(0,0,0,.65);animation:spin 6s linear infinite}
+  .disc::after{content:'';position:absolute;inset:24px;border-radius:50%;border:1px solid rgba(255,255,255,.07)}
+  @keyframes spin{from{transform:rotate(0)}to{transform:rotate(360deg)}}
+  .cover{position:relative;z-index:2;width:340px;height:340px;border-radius:22px;background:#1a1c24;box-shadow:0 24px 60px rgba(0,0,0,.7);overflow:hidden;border:1px solid rgba(255,255,255,.12);display:flex;align-items:center;justify-content:center}
+  .cover img{width:100%;height:100%;object-fit:cover;display:none}
+  .cover .fallback{font-size:22px;letter-spacing:.18em;color:#e8b655;text-transform:uppercase;font-weight:700}
+  .meta{flex:1;min-width:0;padding-left:20px}
+  .pill{display:inline-flex;align-items:center;gap:10px;padding:8px 16px;border-radius:999px;background:rgba(255,255,255,.10);border:1px solid rgba(255,255,255,.14);font-size:15px;letter-spacing:.12em;text-transform:uppercase;color:#81c995;font-weight:700;margin-bottom:22px}
+  .dot{width:10px;height:10px;border-radius:50%;background:#81c995;box-shadow:0 0 12px #81c995}
+  h1{font-size:48px;line-height:1.12;font-weight:700;margin-bottom:14px;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+  .artist{font-size:30px;color:#e8b655;font-weight:600;margin-bottom:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .album{font-size:22px;color:rgba(246,244,239,.68);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  cast-media-player{display:none}
+</style>
+</head>
+<body>
+<div id="bg"></div>
+<div class="scrim"></div>
+<div class="stage">
+  <div class="art-wrap">
+    <div class="disc"></div>
+    <div class="cover">
+      <img id="cover" alt="">
+      <div class="fallback" id="fallback">LIVE VINYL</div>
+    </div>
+  </div>
+  <div class="meta">
+    <div class="pill"><span class="dot"></span><span>NOW SPINNING &middot; 256K LIVE</span></div>
+    <h1 id="title">Vinyl Turntable</h1>
+    <div class="artist" id="artist">Live Analog Input</div>
+    <div class="album" id="album"></div>
+  </div>
+</div>
+<cast-media-player></cast-media-player>
+<script>
+const context = cast.framework.CastReceiverContext.getInstance();
+const playerManager = context.getPlayerManager();
+
+playerManager.setMessageInterceptor(cast.framework.messages.MessageType.LOAD, req => {
+  req.media.streamType = cast.framework.messages.StreamType.LIVE;
+  req.media.duration = -1;
+  return req;
+});
+
+const options = new cast.framework.CastReceiverOptions();
+options.disableIdleTimeout = true;
+context.start(options);
+
+let lastArtVer = -1;
+async function pollMeta() {
+  try {
+    const r = await fetch('/api/status', { cache: 'no-store' });
+    const d = await r.json();
+    const n = d.now_playing || {};
+    document.getElementById('title').textContent = n.title || 'Vinyl Turntable';
+    document.getElementById('artist').textContent = n.artist || 'Live Analog Input';
+    document.getElementById('album').textContent = n.album || '';
+    if (n.has_art && n.art_version && n.art_version !== lastArtVer) {
+      lastArtVer = n.art_version;
+      const url = '/api/art/hq.jpg?v=' + n.art_version;
+      const img = document.getElementById('cover');
+      img.onload = () => {
+        img.style.display = 'block';
+        document.getElementById('fallback').style.display = 'none';
+        const bg = document.getElementById('bg');
+        bg.style.backgroundImage = 'url(' + url + ')';
+        bg.style.opacity = '1';
+      };
+      img.src = url;
+    } else if (!n.has_art && lastArtVer !== 0) {
+      lastArtVer = 0;
+      document.getElementById('cover').style.display = 'none';
+      document.getElementById('fallback').style.display = 'block';
+      document.getElementById('bg').style.opacity = '0';
+    }
+  } catch (e) {}
+}
+pollMeta();
+setInterval(pollMeta, 4000);
+</script>
+</body>
+</html>"""
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -222,9 +639,9 @@ async def index() -> str:
     title = html.escape(settings.name)
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{title} Shazam Helper</title>
+<title>{title} Vinyl Helper</title>
 <style>
-:root{{--bg:#0e1012;--panel:#171a1e;--line:#2d3138;--ink:#f5f2eb;--muted:#9ea4ad;--gold:#e9b44c}}
+:root{{--bg:#0e1012;--panel:#171a1e;--line:#2d3138;--ink:#f5f2eb;--muted:#9ea4ad;--gold:#e9b44c;--green:#6fd697}}
 *{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif;padding:28px 16px}}
 .wrap{{max-width:680px;margin:auto}}.card{{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:22px;margin-bottom:16px}}
 .eyebrow{{color:var(--gold);font-size:11px;letter-spacing:.15em;text-transform:uppercase}}h1{{margin:4px 0 12px;font:600 28px Georgia,serif}}
@@ -232,9 +649,10 @@ async def index() -> str:
 .title{{font-size:22px;font-weight:700}}.sub{{color:var(--muted)}}input{{width:100%;padding:9px;margin:6px 0;border-radius:6px;border:1px solid var(--line);background:#0c0e10;color:var(--ink)}}
 button{{border:0;border-radius:7px;padding:9px 14px;font-weight:700;cursor:pointer;background:var(--gold);color:#17120a;margin-right:8px}}
 button.sec{{background:#262a30;color:var(--ink);border:1px solid #393f47}}
+a.stream{{color:var(--green);text-decoration:none;font-weight:700}}
 </style></head><body><main class="wrap">
-<div class="card"><div class="eyebrow">ESP32-S3 Shazam &amp; Art Helper (Free ShazamIO)</div><h1>{title}</h1>
-<div class="now"><img id="art" class="art" alt=""><div style="flex:1"><div class="title" id="song">Waiting for ESP32 clip...</div><div class="sub" id="artist"></div><div class="sub" id="src" style="font-size:12px;margin-top:6px"></div></div></div></div>
+<div class="card"><div class="eyebrow">ESP32-S3 Shazam, Art &amp; 256k MP3 Cast Relay</div><h1>{title}</h1>
+<div class="now"><img id="art" class="art" alt=""><div style="flex:1"><div class="title" id="song">Waiting for ESP32 clip...</div><div class="sub" id="artist"></div><div class="sub" id="src" style="font-size:12px;margin-top:6px"></div><div style="margin-top:8px;font-size:13px">MP3 Cast Relay: <a class="stream" href="/stream.mp3" target="_blank">/stream.mp3</a> <span id="lst" class="sub"></span></div></div></div></div>
 <div class="card"><div class="eyebrow">Manual Override</div>
 <input id="a" placeholder="Artist"><input id="al" placeholder="Album"><input id="t" placeholder="Track">
 <div style="margin-top:10px"><button onclick="save()">Set Metadata</button><button class="sec" onclick="clr()">Clear</button></div></div>
@@ -243,7 +661,8 @@ async function refresh(){{const d=await(await fetch('/api/status')).json();const
 document.getElementById('song').textContent=n.title||'Waiting for ESP32 clip...';
 document.getElementById('artist').textContent=[n.artist,n.album].filter(Boolean).join(' · ');
 document.getElementById('src').textContent='Source: '+(n.source||'idle');
-const img=document.getElementById('art');if(n.art_version){{img.src='/api/art/current.jpg?v='+n.art_version;img.style.visibility='visible'}}else{{img.style.visibility='hidden'}}}}
+document.getElementById('lst').textContent=d.mp3_listeners>0?('('+d.mp3_listeners+' active)'):'(standby)';
+const img=document.getElementById('art');if(n.has_art&&n.art_version){{img.src='/api/art/hq.jpg?v='+n.art_version+'&t=1';img.style.visibility='visible'}}else{{img.style.visibility='hidden'}}}}
 async function save(){{await fetch('/api/metadata',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{artist:a.value,album:al.value,title:t.value}})}});refresh()}}
 async function clr(){{await fetch('/api/metadata',{{method:'DELETE'}});refresh()}}
 refresh();setInterval(refresh,4000);
