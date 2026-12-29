@@ -37,6 +37,8 @@ static esp_err_t http_collect_cb(esp_http_client_event_t* evt) {
             const auto* p = static_cast<const uint8_t*>(evt->data);
             hb->data->insert(hb->data->end(), p, p + evt->data_len);
         }
+        // Gentle yield between art chunks so 2.4 GHz RX never crowds out outgoing WAV Cast TX
+        vTaskDelay(pdMS_TO_TICKS(4));
     }
     return ESP_OK;
 }
@@ -105,6 +107,7 @@ static bool fetch_and_decode_art(const std::string& art_url) {
     hcfg.url = art_url.c_str();
     hcfg.method = HTTP_METHOD_GET;
     hcfg.timeout_ms = 6000;
+    hcfg.buffer_size = 1024;
     hcfg.event_handler = http_collect_cb;
     hcfg.user_data = &hb;
     esp_http_client_handle_t cli = esp_http_client_init(&hcfg);
@@ -224,12 +227,12 @@ static void run_recognition(const AppConfig& cfg) {
 
     ESP_LOGI(TAG, "Posting %u KB WAV clip (paced) to %s", static_cast<unsigned>(wav.size() / 1024), url.c_str());
 
-    // Stream in 4*MSS (5760 B) paced chunks so Linux ACKs immediately (no Delayed-ACK)
-    // while leaving >85% of 2.4 GHz Wi-Fi TX airtime free for real-time Sendspin FLAC!
+    // Stream in ultra-gentle 2*MSS (2880 B) paced chunks (~72 KB/s) so 2.4 GHz Wi-Fi stays wide open
+    // for the real-time lossless WAV Cast stream!
     esp_err_t err = esp_http_client_open(cli, static_cast<int>(wav.size()));
     int status = -1;
     if (err == ESP_OK) {
-        static constexpr size_t PACE_CHUNK = 4 * 1440; // 5760 bytes = exact 4x TCP MSS
+        static constexpr size_t PACE_CHUNK = 2 * 1440; // 2880 bytes = exact 2x TCP MSS
         size_t sent = 0;
         while (sent < wav.size()) {
             const size_t n = std::min(PACE_CHUNK, wav.size() - sent);
@@ -240,7 +243,7 @@ static void run_recognition(const AppConfig& cfg) {
             }
             sent += static_cast<size_t>(w);
             if (sent < wav.size()) {
-                vTaskDelay(pdMS_TO_TICKS(30)); // Gentle ~192 KB/s pacing -> zero FLAC jitter
+                vTaskDelay(pdMS_TO_TICKS(40)); // Ultra-gentle ~72 KB/s pacing -> zero Cast audio hiccups
             }
         }
     }

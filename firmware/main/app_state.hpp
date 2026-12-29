@@ -39,25 +39,14 @@ struct AppRuntimeState {
     std::atomic<bool> signal_present{false};
     std::atomic<uint32_t> usb_frames_rx{0};
 
-    // Sendspin
-    std::atomic<bool> sendspin_started{false};
-    std::atomic<bool> sendspin_connected{false};
-    std::atomic<bool> sendspin_paired{false};
-    std::atomic<bool> sendspin_streaming{false};
-    std::atomic<uint32_t> dropped_writes{0};
-    std::string sendspin_client_id;
-    std::string sendspin_pairing_token;
-    std::string pairing_code;            // Non-empty when MA shows 6-digit PIN
-    bool pairing_window_prompt = false;  // True when user gesture needed to admit pairing
-
-    // Direct HTTP MP3 Cast stream (:8080/stream.mp3)
+    // Direct Lossless HTTP WAV Cast stream (:8080/stream.wav)
     std::atomic<int> mp3_listeners{0};
 
     // Track / Shazam
     std::atomic<bool> recognizing{false};
     std::string last_shazam_status;
     TrackInfo track;
-    uint16_t* art_rgb565 = nullptr;      // PSRAM 160x160 RGB565 (byte-swapped for SPI ST7789)
+    uint16_t* art_rgb565 = nullptr;      // PSRAM 160x160 RGB565
 };
 
 inline AppRuntimeState& app_state() {

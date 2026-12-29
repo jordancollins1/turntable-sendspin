@@ -72,14 +72,10 @@ void app_config_init() {
     s_cfg.wifi_pass = nvs_get_str_or(h, "wifi_pass", "");
     s_cfg.device_name = nvs_get_str_or(h, "dev_name", "Turntable");
     s_cfg.mdns_host = nvs_get_str_or(h, "mdns_host", "turntable");
-    s_cfg.codec = nvs_get_str_or(h, "codec", "flac");
-    s_cfg.sendspin_port = static_cast<uint16_t>(nvs_get_u32_or(h, "ss_port", 8928));
-    s_cfg.sendspin_server_url = nvs_get_str_or(h, "ss_url", "");
 
-    s_cfg.threshold_dbfs = static_cast<float>(nvs_get_i32_or(h, "thresh_x10", -450)) / 10.0f;
-    s_cfg.present_hold_ms = nvs_get_u32_or(h, "pres_ms", 600);
-    s_cfg.absent_hold_ms = nvs_get_u32_or(h, "abs_ms", 15000);
-    s_cfg.usb_swap_dp_dm = nvs_get_u8_or(h, "usb_swap", 0) != 0;
+    s_cfg.threshold_dbfs = static_cast<float>(nvs_get_i32_or(h, "thresh_x10", -350)) / 10.0f;
+    s_cfg.present_hold_ms = nvs_get_u32_or(h, "pres_ms", 1500);
+    s_cfg.absent_hold_ms = nvs_get_u32_or(h, "abs_ms", 8000);
 
     s_cfg.shazam_url = nvs_get_str_or(h, "shaz_url", "");
     s_cfg.auto_recognize = nvs_get_u8_or(h, "auto_rec", 1) != 0;
@@ -99,10 +95,10 @@ void app_config_init() {
     xSemaphoreGive(s_mutex);
 
     nvs_close(h);
-    ESP_LOGI(TAG, "Loaded config: name='%s', wifi='%s', codec='%s'",
+    ESP_LOGI(TAG, "Loaded config: name='%s', wifi='%s', thresh=%.1f dBFS",
              s_cfg.device_name.c_str(),
              s_cfg.wifi_ssid.empty() ? "(unset)" : s_cfg.wifi_ssid.c_str(),
-             s_cfg.codec.c_str());
+             s_cfg.threshold_dbfs);
 }
 
 AppConfig app_config_get() {
@@ -116,8 +112,6 @@ bool app_config_save(const AppConfig& in) {
     AppConfig cfg = in;
     if (cfg.device_name.empty()) cfg.device_name = "Turntable";
     if (cfg.mdns_host.empty()) cfg.mdns_host = "turntable";
-    if (cfg.codec != "pcm" && cfg.codec != "flac" && cfg.codec != "opus") cfg.codec = "flac";
-    if (cfg.sendspin_port == 0) cfg.sendspin_port = 8928;
     cfg.threshold_dbfs = std::clamp(cfg.threshold_dbfs, -90.0f, -5.0f);
     cfg.present_hold_ms = std::clamp<uint32_t>(cfg.present_hold_ms, 50, 10000);
     cfg.absent_hold_ms = std::clamp<uint32_t>(cfg.absent_hold_ms, 1000, 120000);
@@ -136,14 +130,10 @@ bool app_config_save(const AppConfig& in) {
     nvs_set_str(h, "wifi_pass", cfg.wifi_pass.c_str());
     nvs_set_str(h, "dev_name", cfg.device_name.c_str());
     nvs_set_str(h, "mdns_host", cfg.mdns_host.c_str());
-    nvs_set_str(h, "codec", cfg.codec.c_str());
-    nvs_set_u32(h, "ss_port", cfg.sendspin_port);
-    nvs_set_str(h, "ss_url", cfg.sendspin_server_url.c_str());
 
     nvs_set_i32(h, "thresh_x10", static_cast<int32_t>(cfg.threshold_dbfs * 10.0f));
     nvs_set_u32(h, "pres_ms", cfg.present_hold_ms);
     nvs_set_u32(h, "abs_ms", cfg.absent_hold_ms);
-    nvs_set_u8(h, "usb_swap", cfg.usb_swap_dp_dm ? 1 : 0);
 
     nvs_set_str(h, "shaz_url", cfg.shazam_url.c_str());
     nvs_set_u8(h, "auto_rec", cfg.auto_recognize ? 1 : 0);
@@ -177,11 +167,6 @@ bool app_config_save(const AppConfig& in) {
 void app_config_factory_reset() {
     nvs_handle_t h = 0;
     if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
-        nvs_erase_all(h);
-        nvs_commit(h);
-        nvs_close(h);
-    }
-    if (nvs_open("sendspin", NVS_READWRITE, &h) == ESP_OK) {
         nvs_erase_all(h);
         nvs_commit(h);
         nvs_close(h);

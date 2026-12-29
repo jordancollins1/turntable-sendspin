@@ -3,17 +3,14 @@
 #include "app_config.hpp"
 #include "app_state.hpp"
 #include "mp3_stream.hpp"
-#include "sendspin_service.hpp"
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
-#include "esp_private/usb_phy.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
-#include "hal/usb_wrap_ll.h"
 #include "soc/soc.h"
 #include "soc/usb_serial_jtag_struct.h"
 #include "usb/uac_host.h"
@@ -78,7 +75,6 @@ static void uac_device_cb(uac_host_device_handle_t handle, const uac_host_device
     }
 }
 
-static usb_phy_handle_t s_phy_hdl = nullptr;
 static constexpr uint32_t USB_DWC_HPRT_ADDR = 0x60080440;
 
 static void log_usb_hprt_state(const char* prefix) {
@@ -95,40 +91,15 @@ static void log_usb_hprt_state(const char* prefix) {
 }
 
 static void usb_host_lib_task(void*) {
-    AppConfig cfg = app_config_get();
-
     // Detach USB-Serial-JTAG controller completely from the internal PHY pads before Host init
     USB_SERIAL_JTAG.conf0.usb_pad_enable = 0;
 
     usb_host_config_t host_cfg{};
     host_cfg.intr_flags = ESP_INTR_FLAG_LEVEL2;
-
-    if (cfg.usb_swap_dp_dm) {
-        usb_phy_config_t phy_cfg{};
-        phy_cfg.controller = USB_PHY_CTRL_OTG;
-        phy_cfg.target = USB_PHY_TARGET_INT;
-        phy_cfg.otg_mode = USB_OTG_MODE_HOST;
-        phy_cfg.otg_speed = USB_PHY_SPEED_UNDEFINED;
-        ESP_ERROR_CHECK(usb_new_phy(&phy_cfg, &s_phy_hdl));
-        usb_wrap_ll_phy_enable_pin_exchg(&USB_WRAP, true);
-        host_cfg.skip_phy_setup = true;
-    } else {
-        // 100% stock ESP-IDF internal PHY setup (D- = GPIO19, D+ = GPIO20)
-        host_cfg.skip_phy_setup = false;
-    }
+    host_cfg.skip_phy_setup = false; // Native ESP32-S3 OTG PHY: D- = GPIO19, D+ = GPIO20
 
     ESP_ERROR_CHECK(usb_host_install(&host_cfg));
-    ESP_LOGI(TAG, "USB Host installed on core %d (swap=%s -> D-=%s, D+=%s)",
-             xPortGetCoreID(),
-             cfg.usb_swap_dp_dm ? "ON" : "OFF",
-             cfg.usb_swap_dp_dm ? "GPIO20" : "GPIO19",
-             cfg.usb_swap_dp_dm ? "GPIO19" : "GPIO20");
-    ESP_LOGI(TAG, "USB regs: WRAP=0x%08lx RTC=0x%08lx USJ=0x%08lx GUSBCFG=0x%08lx HCFG=0x%08lx",
-             static_cast<unsigned long>(USB_WRAP.otg_conf.val),
-             static_cast<unsigned long>(RTCCNTL.usb_conf.val),
-             static_cast<unsigned long>(USB_SERIAL_JTAG.conf0.val),
-             static_cast<unsigned long>(REG_READ(0x6008000C)),
-             static_cast<unsigned long>(REG_READ(0x60080400)));
+    ESP_LOGI(TAG, "USB Host installed on core %d (D-=GPIO19, D+=GPIO20)", xPortGetCoreID());
     log_usb_hprt_state("USB init");
 
     while (true) {
@@ -343,27 +314,9 @@ static void usb_capture_task(void*) {
     uint32_t hprt_poll_div = 0;
     AppConfig cfg = app_config_get();
 
-    // PLL-disciplined sample clock in esp_timer_get_time() domain:
-    // Keeps capture_time_us jitter < 0.2 ms so aiosendspin's 15 ms _GAP_THRESHOLD_US
-    // NEVER inserts false silence gaps when FreeRTOS/USB read wakeups jitter!
-    double stream_clock_us = 0.0;
-    bool clock_anchored = false;
-    int64_t last_read_us = 0;
-
-    // 10-second live streaming diagnostics (only logs while Sendspin is streaming)
-    int64_t stat_window_start_us = 0;
-    uint64_t stat_frames = 0;
-    int64_t stat_max_gap_us = 0;
-    uint32_t stat_pll_resets = 0;
-    uint32_t stat_last_drops = 0;
-    double stat_last_err_us = 0.0;
-
     while (true) {
         if (!s_rx_ready) {
             contrary_frames = 0;
-            clock_anchored = false;
-            last_read_us = 0;
-            stat_window_start_us = 0;
             if (++hprt_poll_div >= 20) { // Check every ~1 s while waiting for preamp
                 hprt_poll_div = 0;
                 uint32_t cur = REG_READ(USB_DWC_HPRT_ADDR) & 0x00061DF5U;
@@ -397,75 +350,15 @@ static void usb_capture_task(void*) {
             continue;
         }
 
-        const int64_t now_us = esp_timer_get_time();
-
         // Align to whole stereo 16-bit frames (4 bytes/frame)
         bytes_read &= ~3U;
         const size_t frame_count = bytes_read / 4;
         const auto* samples = reinterpret_cast<const int16_t*>(pcm_buf);
 
         auto& st = app_state();
-        const uint32_t sr = st.sample_rate ? st.sample_rate : TARGET_SAMPLE_RATE;
-        const double chunk_us = static_cast<double>(frame_count) * 1'000'000.0 / static_cast<double>(sr);
-        const double wall_first_us = static_cast<double>(now_us) - chunk_us;
 
-        if (last_read_us > 0) {
-            const int64_t gap_us = now_us - last_read_us;
-            if (gap_us > stat_max_gap_us) stat_max_gap_us = gap_us;
-        }
-        last_read_us = now_us;
-
-        if (!clock_anchored) {
-            stream_clock_us = wall_first_us;
-            clock_anchored = true;
-            stat_last_err_us = 0.0;
-        } else {
-            const double err_us = wall_first_us - stream_clock_us;
-            stat_last_err_us = err_us;
-            if (std::fabs(err_us) > 150'000.0) {
-                // Genuine >150 ms USB capture stall -> re-anchor cleanly
-                stream_clock_us = wall_first_us;
-                ++stat_pll_resets;
-            } else {
-                // Gentle 0.4% PLL tracks crystal drift smoothly while rejecting OS/USB wakeup jitter
-                stream_clock_us += err_us * 0.004;
-            }
-        }
-
-        const int64_t capture_time_us = static_cast<int64_t>(std::llround(stream_clock_us));
-        stream_clock_us += chunk_us;
-
-        // 1. Forward immediately to Sendspin SourceRole & Direct HTTP MP3 Cast stream
-        sendspin_service_write_audio(pcm_buf, bytes_read, capture_time_us);
+        // 1. Forward immediately into the 2 MB zero-CPU lossless HTTP WAV ring
         mp3_stream_write_audio(pcm_buf, bytes_read);
-
-        // Periodic 10-second streaming telemetry to pinpoint USB vs Wi-Fi vs MA issues cleanly
-        if (st.sendspin_streaming.load(std::memory_order_relaxed)) {
-            if (stat_window_start_us == 0) {
-                stat_window_start_us = now_us;
-                stat_frames = 0;
-                stat_max_gap_us = 0;
-                stat_pll_resets = 0;
-                stat_last_drops = st.dropped_writes.load(std::memory_order_relaxed);
-            }
-            stat_frames += frame_count;
-            const int64_t elapsed_us = now_us - stat_window_start_us;
-            if (elapsed_us >= 10'000'000LL) {
-                const uint32_t cur_drops = st.dropped_writes.load(std::memory_order_relaxed);
-                const uint32_t win_drops = cur_drops - stat_last_drops;
-                const double hz = static_cast<double>(stat_frames) * 1'000'000.0 / static_cast<double>(elapsed_us);
-                ESP_LOGI(TAG, "Stream stats (10s): usb=%.0f Hz, max_read_gap=%.1f ms, pll_err=%.1f ms, resets=%lu, drops=%lu",
-                         hz, static_cast<double>(stat_max_gap_us) / 1000.0, stat_last_err_us / 1000.0,
-                         static_cast<unsigned long>(stat_pll_resets), static_cast<unsigned long>(win_drops));
-                stat_window_start_us = now_us;
-                stat_frames = 0;
-                stat_max_gap_us = 0;
-                stat_pll_resets = 0;
-                stat_last_drops = cur_drops;
-            }
-        } else {
-            stat_window_start_us = 0;
-        }
 
         // 2. Meter RMS & Peak in dBFS for VU bar and line-sense hysteresis
         double sum_sq = 0.0;
@@ -530,17 +423,28 @@ bool usb_audio_snapshot_shazam_wav(std::vector<uint8_t>& out_wav, uint32_t secon
     if (!s_shazam_ring || !s_shazam_lock) return false;
     seconds = std::clamp<uint32_t>(seconds, 4, 10);
     const size_t wanted_samples = static_cast<size_t>(seconds) * SHAZAM_RATE;
+    const uint32_t pcm_bytes = static_cast<uint32_t>(wanted_samples * sizeof(int16_t));
+
+    // Pre-allocate PSRAM buffer OUTSIDE s_shazam_lock so usb_capture_task (prio 7) NEVER blocks on malloc!
+    out_wav.resize(44 + pcm_bytes);
 
     xSemaphoreTake(s_shazam_lock, portMAX_DELAY);
     if (s_shazam_filled < wanted_samples) {
         xSemaphoreGive(s_shazam_lock);
+        out_wav.clear();
         return false;
     }
 
-    const uint32_t pcm_bytes = static_cast<uint32_t>(wanted_samples * sizeof(int16_t));
-    out_wav.resize(44 + pcm_bytes);
+    size_t start_pos = (s_shazam_write_pos + SHAZAM_RING_SAMPLES - wanted_samples) % SHAZAM_RING_SAMPLES;
+    size_t first_part = std::min(wanted_samples, SHAZAM_RING_SAMPLES - start_pos);
+    memcpy(out_wav.data() + 44, s_shazam_ring + start_pos, first_part * sizeof(int16_t));
+    if (first_part < wanted_samples) {
+        memcpy(out_wav.data() + 44 + first_part * sizeof(int16_t),
+               s_shazam_ring, (wanted_samples - first_part) * sizeof(int16_t));
+    }
+    xSemaphoreGive(s_shazam_lock);
 
-    // Standard 44-byte PCM WAV header (12 kHz, 16-bit, 1 channel)
+    // Standard 44-byte PCM WAV header (12 kHz, 16-bit, 1 channel) written lock-free
     auto write_u32 = [&](size_t off, uint32_t v) {
         out_wav[off + 0] = v & 0xFF;
         out_wav[off + 1] = (v >> 8) & 0xFF;
@@ -558,21 +462,12 @@ bool usb_audio_snapshot_shazam_wav(std::vector<uint8_t>& out_wav, uint32_t secon
     write_u32(16, 16);                  // PCM fmt chunk size
     write_u16(20, 1);                   // PCM format
     write_u16(22, 1);                   // Mono
-    write_u32(24, SHAZAM_RATE);         // 16000 Hz
+    write_u32(24, SHAZAM_RATE);         // 12000 Hz
     write_u32(28, SHAZAM_RATE * 2);     // Byte rate
     write_u16(32, 2);                   // Block align
     write_u16(34, 16);                  // Bits per sample
     memcpy(out_wav.data() + 36, "data", 4);
     write_u32(40, pcm_bytes);
 
-    size_t start_pos = (s_shazam_write_pos + SHAZAM_RING_SAMPLES - wanted_samples) % SHAZAM_RING_SAMPLES;
-    size_t first_part = std::min(wanted_samples, SHAZAM_RING_SAMPLES - start_pos);
-    memcpy(out_wav.data() + 44, s_shazam_ring + start_pos, first_part * sizeof(int16_t));
-    if (first_part < wanted_samples) {
-        memcpy(out_wav.data() + 44 + first_part * sizeof(int16_t),
-               s_shazam_ring, (wanted_samples - first_part) * sizeof(int16_t));
-    }
-
-    xSemaphoreGive(s_shazam_lock);
     return true;
 }

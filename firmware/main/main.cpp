@@ -3,7 +3,6 @@
 #include "display_st7789.hpp"
 #include "log_buffer.hpp"
 #include "mp3_stream.hpp"
-#include "sendspin_service.hpp"
 #include "shazam_client.hpp"
 #include "usb_audio.hpp"
 #include "web_ui.hpp"
@@ -15,14 +14,14 @@
 #include "esp_ota_ops.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
 #include "freertos/idf_additions.h"
+#include "freertos/task.h"
 
 static const char* TAG = "turntable_main";
 static constexpr gpio_num_t PIN_BOOT_BTN = GPIO_NUM_0;
 
 // Built-in BOOT button:
-//   Short press (<1s): approve Sendspin pairing window (or trigger Shazam if already paired & spinning)
+//   Short press (<1s): wake display for 15s (and trigger Shazam if a record is spinning)
 //   Hold 3+ seconds:   enter Wi-Fi setup hotspot ("Turntable-Setup")
 static void button_task(void*) {
     gpio_config_t io{};
@@ -50,8 +49,7 @@ static void button_task(void*) {
         } else if (!down && pressed) {
             if (!long_fired && (now - press_start_us) >= 50'000LL) {
                 display_st7789_wake(15000);
-                auto& st = app_state();
-                if (st.signal_present.load()) {
+                if (app_state().signal_present.load()) {
                     ESP_LOGI(TAG, "BOOT short press -> waking display & triggering Shazam");
                     shazam_client_trigger_now();
                 } else {
@@ -66,7 +64,7 @@ static void button_task(void*) {
 
 extern "C" void app_main(void) {
     log_buffer_init();
-    ESP_LOGI(TAG, "=== ESP32-S3 Turntable Sendspin Controller booting ===");
+    ESP_LOGI(TAG, "=== ESP32-S3 Hi-Fi Vinyl Streamer booting ===");
 
     app_state_init();
     app_config_init();
@@ -75,7 +73,7 @@ extern "C" void app_main(void) {
     usb_audio_init();
     vTaskDelay(pdMS_TO_TICKS(250));
 
-    // 2. Bring up the 1.9" ST7789 display immediately so status / AP / PIN shows right away
+    // 2. Bring up the 1.9" ST7789 Material You display
     display_st7789_init();
 
     // 3. Wi-Fi STA (or captive portal SoftAP "Turntable-Setup" if unconfigured)
@@ -84,8 +82,7 @@ extern "C" void app_main(void) {
     // 4. Port 80 Web UI + Captive Portal + OTA uploader
     web_ui_init();
 
-    // 5. Direct Lossless HTTP WAV Cast stream on :8080/stream.wav (zero encoder CPU!)
-    //    Sendspin is intentionally disabled to free +30 KB internal DRAM & stop MA from hijacking speakers.
+    // 5. Direct Lossless 48 kHz HTTP WAV Cast stream on :8080/stream.wav (zero encoder CPU!)
     mp3_stream_init();
 
     // 6. Optional Unraid Shazam clip client + album art fetcher + HA trigger
@@ -95,7 +92,7 @@ extern "C" void app_main(void) {
     xTaskCreatePinnedToCoreWithCaps(
         button_task, "boot_btn", 3072, nullptr, 2, nullptr, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 
-    // Confirm OTA image healthy once all subsystems (Display, Wi-Fi, Web UI, Sendspin, USB) initialized cleanly
+    // Confirm OTA image healthy once all subsystems initialized cleanly
     esp_ota_mark_app_valid_cancel_rollback();
 
     ESP_LOGI(TAG, "All subsystems initialized (free internal DRAM: %u KB, PSRAM: %u KB)",

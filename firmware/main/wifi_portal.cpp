@@ -101,7 +101,7 @@ static void start_captive_dns() {
     }
 }
 
-void wifi_portal_update_mdns(const std::string& host, const std::string& friendly_name, uint16_t sendspin_port) {
+void wifi_portal_update_mdns(const std::string& host, const std::string& friendly_name) {
     bool first_init = !s_mdns_started;
     if (first_init) {
         if (mdns_init() != ESP_OK) {
@@ -118,7 +118,6 @@ void wifi_portal_update_mdns(const std::string& host, const std::string& friendl
         mdns_service_remove("_http", "_tcp");
     }
     mdns_service_add(friendly_name.c_str(), "_http", "_tcp", 80, nullptr, 0);
-    (void)sendspin_port;
     ESP_LOGI(TAG, "mDNS advertising %s.local (HTTP :80 & Lossless WAV :8080, name='%s')",
              host.c_str(), friendly_name.c_str());
 }
@@ -185,7 +184,7 @@ static void wifi_event_handler(void*, esp_event_base_t base, int32_t id, void* d
         esp_wifi_set_ps(WIFI_PS_NONE);
 
         auto cfg = app_config_get();
-        wifi_portal_update_mdns(cfg.mdns_host, cfg.device_name, cfg.sendspin_port);
+        wifi_portal_update_mdns(cfg.mdns_host, cfg.device_name);
         ESP_LOGI(TAG, "Wi-Fi connected! IP: %s (http://%s.local)", ip_buf, cfg.mdns_host.c_str());
     }
 }

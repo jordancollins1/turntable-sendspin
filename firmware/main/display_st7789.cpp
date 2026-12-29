@@ -90,11 +90,6 @@ static lv_obj_t* s_eq_bars[EQ_BARS] = {};
 static lv_obj_t* s_sub_wifi_pill = nullptr;
 static lv_obj_t* s_sub_wifi_lbl = nullptr;
 
-// Pairing overlay modal (only visible during active Sendspin pairing)
-static lv_obj_t* s_pair_overlay = nullptr;
-static lv_obj_t* s_pair_sub = nullptr;
-static lv_obj_t* s_pair_pin = nullptr;
-
 // Resized 144x144 RGB565 album art buffer for LVGL image widget
 static uint16_t* s_art_disp_buf = nullptr;
 static lv_image_dsc_t s_art_dsc{};
@@ -387,38 +382,6 @@ static void build_material_you_ui() {
     lv_label_set_text(s_sub_wifi_lbl, "WiFi: Turntable-Setup");
     lv_obj_set_style_text_font(s_sub_wifi_lbl, &lv_font_montserrat_12, 0);
     lv_obj_set_style_text_color(s_sub_wifi_lbl, lv_color_hex(0xF6C86E), 0);
-
-    // -------------------------------------------------------------------------
-    // Sendspin Pairing Modal Overlay (only shown while actively pairing with MA)
-    // -------------------------------------------------------------------------
-    s_pair_overlay = lv_obj_create(s_scr);
-    lv_obj_set_size(s_pair_overlay, LCD_W - 24, LCD_H - 24);
-    lv_obj_center(s_pair_overlay);
-    lv_obj_set_style_radius(s_pair_overlay, 20, 0);
-    lv_obj_set_style_bg_color(s_pair_overlay, lv_color_hex(0x1B1F27), 0);
-    lv_obj_set_style_bg_opa(s_pair_overlay, LV_OPA_90, 0);
-    lv_obj_set_style_border_width(s_pair_overlay, 2, 0);
-    lv_obj_set_style_border_color(s_pair_overlay, lv_color_hex(0xA8C7FA), 0);
-    lv_obj_clear_flag(s_pair_overlay, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(s_pair_overlay, LV_OBJ_FLAG_HIDDEN);
-
-    lv_obj_t* pair_hdr = lv_label_create(s_pair_overlay);
-    lv_label_set_text(pair_hdr, "PAIR WITH MUSIC ASSISTANT");
-    lv_obj_set_style_text_font(pair_hdr, &lv_font_montserrat_12, 0);
-    lv_obj_set_style_text_color(pair_hdr, lv_color_hex(0xA8C7FA), 0);
-    lv_obj_align(pair_hdr, LV_ALIGN_TOP_MID, 0, 8);
-
-    s_pair_pin = lv_label_create(s_pair_overlay);
-    lv_label_set_text(s_pair_pin, "------");
-    lv_obj_set_style_text_font(s_pair_pin, &lv_font_montserrat_28, 0);
-    lv_obj_set_style_text_color(s_pair_pin, lv_color_hex(0xFFFFFF), 0);
-    lv_obj_align(s_pair_pin, LV_ALIGN_CENTER, 0, 0);
-
-    s_pair_sub = lv_label_create(s_pair_overlay);
-    lv_label_set_text(s_pair_sub, "Enter PIN in Sendspin Source");
-    lv_obj_set_style_text_font(s_pair_sub, &lv_font_montserrat_12, 0);
-    lv_obj_set_style_text_color(s_pair_sub, lv_color_hex(0x9AA0A6), 0);
-    lv_obj_align(s_pair_sub, LV_ALIGN_BOTTOM_MID, 0, -6);
 }
 
 static void resize_art_to_card(const uint16_t* src_160, uint16_t* dst_144) {
@@ -433,8 +396,7 @@ static void resize_art_to_card(const uint16_t* src_160, uint16_t* dst_144) {
 
 static void lvgl_ui_task(void*) {
     uint32_t last_art_ver = 0;
-    std::string last_title, last_artist, last_album, last_pill_txt, last_pin;
-    bool last_pair_vis = false;
+    std::string last_title, last_artist, last_album, last_pill_txt;
     float spin = 0.0f;
     float smooth_level = 0.0f;
     int ui_tick = 0;
@@ -449,9 +411,7 @@ static void lvgl_ui_task(void*) {
         const bool wifi_ok = st.wifi_connected.load(std::memory_order_relaxed);
         const bool usb_ok = st.usb_connected.load(std::memory_order_relaxed);
         const bool sig = st.signal_present.load(std::memory_order_relaxed);
-        const bool ss_conn = st.sendspin_connected.load(std::memory_order_relaxed);
-        const bool ss_stream = st.sendspin_streaming.load(std::memory_order_relaxed) ||
-                               (st.mp3_listeners.load(std::memory_order_relaxed) > 0);
+        const bool ss_stream = (st.mp3_listeners.load(std::memory_order_relaxed) > 0);
         const bool recognizing = st.recognizing.load(std::memory_order_relaxed);
         const float rms_db = st.rms_dbfs.load(std::memory_order_relaxed);
 
@@ -487,16 +447,14 @@ static void lvgl_ui_task(void*) {
 
         xSemaphoreTake(s_lv_mutex, portMAX_DELAY);
 
-        // Update metadata / art / pairing every ~120ms (3 frames) to stay ultra lightweight
+        // Update metadata / art every ~120ms (3 frames) to stay ultra lightweight
         if (++ui_tick >= 3) {
             ui_tick = 0;
-            std::string pin, title, artist, album;
-            bool pair_prompt = false, has_art = false;
+            std::string title, artist, album;
+            bool has_art = false;
             uint32_t art_ver = 0;
 
             xSemaphoreTake(st.lock, portMAX_DELAY);
-            pin = st.pairing_code;
-            pair_prompt = st.pairing_window_prompt;
             title = st.track.title;
             artist = st.track.artist;
             album = st.track.album;
@@ -548,10 +506,6 @@ static void lvgl_ui_task(void*) {
                 p_txt = "NO PREAMP";
                 dot_col = lv_color_hex(0xF28B82);          // Google Coral Red
                 pill_bg = lv_color_hex(0x3B2323);
-            } else if (ss_conn) {
-                p_txt = "SENDSPIN";
-                dot_col = lv_color_hex(0x8AB4F8);
-                pill_bg = lv_color_hex(0x232D3F);
             }
             if (last_pill_txt != p_txt) {
                 last_pill_txt = p_txt;
@@ -595,21 +549,6 @@ static void lvgl_ui_task(void*) {
             } else {
                 lv_obj_add_flag(s_sub_wifi_pill, LV_OBJ_FLAG_HIDDEN);
                 for (int i = 0; i < EQ_BARS; ++i) lv_obj_clear_flag(s_eq_bars[i], LV_OBJ_FLAG_HIDDEN);
-            }
-
-            // Sendspin Pairing Modal
-            bool show_pair = (!pin.empty() || pair_prompt);
-            if (show_pair != last_pair_vis || pin != last_pin) {
-                last_pair_vis = show_pair;
-                last_pin = pin;
-                if (show_pair) {
-                    lv_label_set_text(s_pair_pin, !pin.empty() ? pin.c_str() : "APPROVE");
-                    lv_label_set_text(s_pair_sub, !pin.empty() ? "Enter PIN in Music Assistant"
-                                                               : "Approve in turntable.local or press BOOT");
-                    lv_obj_clear_flag(s_pair_overlay, LV_OBJ_FLAG_HIDDEN);
-                } else {
-                    lv_obj_add_flag(s_pair_overlay, LV_OBJ_FLAG_HIDDEN);
-                }
             }
         }
 

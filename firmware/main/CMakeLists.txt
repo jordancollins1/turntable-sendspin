@@ -6,7 +6,6 @@ idf_component_register(
         "wifi_portal.cpp"
         "usb_audio.cpp"
         "mp3_stream.cpp"
-        "sendspin_service.cpp"
         "shazam_client.cpp"
         "display_st7789.cpp"
         "web_ui.cpp"
