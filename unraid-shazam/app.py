@@ -345,8 +345,10 @@ class Mp3RelayHub:
             "ffmpeg",
             "-hide_banner",
             "-loglevel", "warning",
-            "-probesize", "4096",
-            "-analyzeduration", "0",
+            "-probesize", "32768",
+            "-analyzeduration", "500000",
+            "-f", "wav",
+            "-c:a", "pcm_s16le",
             "-fflags", "+nobuffer",
             "-flags", "low_delay",
             "-rw_timeout", "5000000",
@@ -369,6 +371,8 @@ class Mp3RelayHub:
             log.info("Starting ffmpeg MP3 relay: %s -> %s CBR MP3", settings.esp32_stream_url, settings.mp3_bitrate)
             stderr_task: asyncio.Task[None] | None = None
             t_start = time.monotonic()
+            t_stat = t_start
+            stat_bytes = 0
             first_logged = False
             try:
                 proc = await asyncio.create_subprocess_exec(
@@ -381,7 +385,6 @@ class Mp3RelayHub:
                 if proc.stderr is not None:
                     stderr_task = asyncio.create_task(self._drain_stderr(proc.stderr))
                 # Read exact multiples of 768 B (3 frames = 2304 B = 72 ms) with a 5s stall watchdog
-                # so an ESP32 reboot / half-open TCP socket NEVER leaves Cast stuck at 0.0s buffering!
                 chunk_size = self.FRAME_BYTES * 3
                 buf = bytearray()
                 while self._running:
@@ -396,9 +399,21 @@ class Mp3RelayHub:
                     while len(buf) >= chunk_size:
                         out = bytes(buf[:chunk_size])
                         del buf[:chunk_size]
+                        stat_bytes += len(out)
+                        now_m = time.monotonic()
                         if not first_logged:
                             first_logged = True
-                            log.info("MP3 relay first audio chunk ready in %.2fs", time.monotonic() - t_start)
+                            log.info("MP3 relay first audio chunk ready in %.2fs", now_m - t_start)
+                        elif now_m - t_stat >= 10.0:
+                            kbps = stat_bytes / (1024.0 * (now_m - t_stat))
+                            log.info(
+                                "MP3 relay stats (10s): rate=%.1f KB/s, hist=%.1fs, clients=%d",
+                                kbps,
+                                len(self._history) * 0.072,
+                                len(self._clients),
+                            )
+                            t_stat = now_m
+                            stat_bytes = 0
                         self._history.append(out)
                         for q in list(self._clients):
                             if q.full():
