@@ -72,7 +72,7 @@ class Settings:
     acrcloud_host = os.getenv("ACRCLOUD_HOST", "").strip()
     acrcloud_access_key = os.getenv("ACRCLOUD_ACCESS_KEY", "").strip()
     acrcloud_access_secret = os.getenv("ACRCLOUD_ACCESS_SECRET", "").strip()
-    recognize_clip_sec = float(os.getenv("RECOGNIZE_CLIP_SEC", "9.0"))
+    recognize_clip_sec = float(os.getenv("RECOGNIZE_CLIP_SEC", "11.5"))
 
 
 settings = Settings()
@@ -88,9 +88,9 @@ now_playing: dict[str, Any] = {
 }
 cached_art_jpeg: bytes = b""
 cached_art_hq_jpeg: bytes = b""
+last_debug_wav: bytes = b""
 recognize_lock = asyncio.Lock()
 _shazam_pool: ProcessPoolExecutor | None = None
-_worker_shazam: Any = None
 
 
 def _get_shazam_pool() -> ProcessPoolExecutor:
@@ -114,7 +114,7 @@ class Mp3RelayHub:
 
     def __init__(self) -> None:
         self._clients: set[asyncio.Queue[bytes]] = set()
-        self._history: deque[bytes] = deque(maxlen=180)  # ~13.0s rolling MP3 history (instant pre-roll & 9s live Shazam)
+        self._history: deque[bytes] = deque(maxlen=200)  # ~14.4s rolling MP3 history (instant pre-roll & 11.5s live Shazam)
         self._running: bool = False
         self._proc: asyncio.subprocess.Process | None = None
         self._pump_task: asyncio.Task[None] | None = None
@@ -347,15 +347,16 @@ def _wrap_pcm16_wav(pcm: bytes, sample_rate: int = 16000) -> bytes:
     return hdr + pcm
 
 
-def _decode_to_clean_pcm16(audio_bytes: bytes) -> bytes:
+def _decode_to_clean_pcm16(audio_bytes: bytes, left_only: bool = False) -> bytes:
     """Transcode live MP3/WAV into raw 16 kHz / 16-bit mono PCM with 65 Hz high-pass (strips vinyl rumble)."""
     is_wav = audio_bytes[:4] == b"RIFF"
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
     if not is_wav:
         cmd += ["-f", "mp3"]
+    af = "pan=mono|c0=c0,highpass=f=65" if left_only else "highpass=f=65"
     cmd += [
         "-i", "pipe:0",
-        "-af", "highpass=f=65",
+        "-af", af,
         "-ac", "1",
         "-ar", "16000",
         "-f", "s16le",
@@ -370,6 +371,39 @@ def _decode_to_clean_pcm16(audio_bytes: bytes) -> bytes:
     except Exception as exc:
         log.warning("ffmpeg clean decode error: %s", exc)
     return b""
+
+
+def _pcm16_stats(pcm: bytes) -> tuple[float, float, float]:
+    """Return (duration_sec, rms_dbfs, peak_dbfs) for 16 kHz / 16-bit mono PCM."""
+    import array
+    import math
+    n = len(pcm) // 2
+    if n == 0:
+        return 0.0, -96.0, -96.0
+    arr = array.array("h")
+    arr.frombytes(pcm[: n * 2])
+    sum_sq = 0.0
+    peak = 0
+    for v in arr:
+        sum_sq += v * v
+        av = -v if v < 0 else v
+        if av > peak:
+            peak = av
+    rms = math.sqrt(sum_sq / n) / 32768.0
+    pk = peak / 32768.0
+    rms_db = 20.0 * math.log10(rms) if rms > 1e-6 else -96.0
+    pk_db = 20.0 * math.log10(pk) if pk > 1e-6 else -96.0
+    return n / 16000.0, rms_db, pk_db
+
+
+def _summarize_shazam_resp(res: Any) -> str:
+    if not isinstance(res, dict):
+        return f"type={type(res).__name__}"
+    matches = res.get("matches")
+    m_len = len(matches) if isinstance(matches, list) else 0
+    retry = res.get("retryms")
+    has_track = bool(res.get("track"))
+    return f"keys={list(res.keys())} matches={m_len} track={has_track} retryms={retry}"
 
 
 async def _lookup_itunes_art(artist: str, title: str) -> str:
@@ -445,34 +479,44 @@ async def _recognize_worker_async(
     prev_art_url: str,
     acr_cfg: dict[str, str],
 ) -> dict[str, Any]:
-    global _worker_shazam
-    if _worker_shazam is None:
-        from shazamio import Shazam
-        _worker_shazam = Shazam()
-    recognize = getattr(_worker_shazam, "recognize", None) or _worker_shazam.recognize_song
+    from shazamio import Shazam
+    # Fresh Shazam() per asyncio.run() so aiohttp sessions are never bound to a closed event loop!
+    shazam = Shazam()
+    recognize = getattr(shazam, "recognize", None) or shazam.recognize_song
 
     # Decode to clean 65 Hz high-pass 16 kHz mono PCM and build a pristine 44-byte WAV header
-    # (avoids ffmpeg pipe:1 0xFFFFFFFF / LIST-INFO chunks that confuse symphonia!)
-    pcm = _decode_to_clean_pcm16(audio_bytes)
+    pcm = _decode_to_clean_pcm16(audio_bytes, left_only=False)
     clean_wav = _wrap_pcm16_wav(pcm, 16000) if pcm else audio_bytes
+    dur_s, rms_db, pk_db = _pcm16_stats(pcm)
+    diag: dict[str, Any] = {
+        "in_bytes": len(audio_bytes),
+        "dur_s": round(dur_s, 2),
+        "rms_db": round(rms_db, 1),
+        "peak_db": round(pk_db, 1),
+    }
     source = "Shazam"
     match: dict[str, str] | None = None
 
-    # Pass 1: Full clip (~9s) through Shazam
+    # Pass 1: Full clip (~11.5s) through Shazam
     try:
         result = await asyncio.wait_for(recognize(clean_wav), timeout=20)
+        diag["pass1"] = _summarize_shazam_resp(result)
         match = parse_shazam(result)
     except Exception as exc:
-        log.warning("Shazam pass 1 error: %s", exc)
+        diag["pass1"] = f"err:{exc}"
 
-    # Pass 2: Shifted-offset tail window (~5.5s) in case the opening seconds were quiet intro/crackle
-    if not match and len(pcm) > int(6.5 * 32000):
-        tail_wav = _wrap_pcm16_wav(pcm[-int(5.5 * 32000) :], 16000)
-        try:
-            result = await asyncio.wait_for(recognize(tail_wav), timeout=15)
-            match = parse_shazam(result)
-        except Exception as exc:
-            log.warning("Shazam pass 2 error: %s", exc)
+    # Pass 2: Left-channel-only tail (~7s) — beats both quiet intros AND any L/R cartridge phase cancellation!
+    if not match:
+        pcm_l = _decode_to_clean_pcm16(audio_bytes, left_only=True)
+        if pcm_l:
+            tail_l = pcm_l[-int(7.0 * 32000) :] if len(pcm_l) > int(7.5 * 32000) else pcm_l
+            tail_wav = _wrap_pcm16_wav(tail_l, 16000)
+            try:
+                result = await asyncio.wait_for(recognize(tail_wav), timeout=15)
+                diag["pass2_left"] = _summarize_shazam_resp(result)
+                match = parse_shazam(result)
+            except Exception as exc:
+                diag["pass2_left"] = f"err:{exc}"
 
     # Pass 3: Optional ACRCloud fallback (configured via ACRCLOUD_HOST/ACCESS_KEY/ACCESS_SECRET)
     if not match and acr_cfg.get("host"):
@@ -481,7 +525,7 @@ async def _recognize_worker_async(
             source = "ACRCloud"
 
     if not match:
-        return {"ok": False, "error": "No matching song found"}
+        return {"ok": False, "error": "No matching song found", "diag": diag, "debug_wav": clean_wav}
 
     small_jpg = b""
     hq_jpg = b""
@@ -493,6 +537,8 @@ async def _recognize_worker_async(
         "source": source,
         "small_jpg": small_jpg,
         "hq_jpg": hq_jpg,
+        "diag": diag,
+        "debug_wav": clean_wav,
     }
 
 
@@ -549,6 +595,11 @@ def cors_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
 @app.options("/{full_path:path}")
 async def handle_options(full_path: str) -> Response:
     return Response(status_code=204, headers=cors_headers({"Access-Control-Max-Age": "86400"}))
+
+
+@app.get("/favicon.ico")
+async def favicon() -> Response:
+    return Response(status_code=204)
 
 
 @app.get("/health")
@@ -620,7 +671,7 @@ async def stream_mp3(request: Request) -> StreamingResponse:
 
 
 async def _run_shazam_bytes(audio_bytes: bytes) -> JSONResponse:
-    global cached_art_jpeg, cached_art_hq_jpeg, _shazam_pool
+    global cached_art_jpeg, cached_art_hq_jpeg, last_debug_wav, _shazam_pool
     acr_cfg = {
         "host": settings.acrcloud_host,
         "key": settings.acrcloud_access_key,
@@ -649,8 +700,16 @@ async def _run_shazam_bytes(audio_bytes: bytes) -> JSONResponse:
                     acr_cfg,
                 )
 
+            if res.get("debug_wav"):
+                last_debug_wav = res["debug_wav"]
+
+            diag = res.get("diag") or {}
             if not res.get("ok"):
-                return JSONResponse({"ok": False, "error": res.get("error", "No matching song found")}, headers=cors_headers())
+                log.info("No match (%s) diag=%s", res.get("error", "none"), diag)
+                return JSONResponse(
+                    {"ok": False, "error": res.get("error", "No matching song found"), "diag": diag},
+                    headers=cors_headers(),
+                )
 
             match = res["match"]
             source = str(res.get("source") or "Shazam")
@@ -662,7 +721,7 @@ async def _run_shazam_bytes(audio_bytes: bytes) -> JSONResponse:
                 now_playing["art_version"] += 1
 
             now_playing.update({**match, "source": source})
-            log.info("Recognized (%s): %s - %s (%s)", source, match["artist"], match["title"], match["album"])
+            log.info("Recognized (%s): %s - %s (%s) diag=%s", source, match["artist"], match["title"], match["album"], diag)
             await publish_to_ha()
 
             art_path = f"/api/art/current.jpg?v={now_playing['art_version']}" if cached_art_jpeg else ""
@@ -681,6 +740,14 @@ async def _run_shazam_bytes(audio_bytes: bytes) -> JSONResponse:
         except Exception as exc:
             log.exception("Recognition failed")
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=502, headers=cors_headers())
+
+
+@app.get("/api/debug-clip.wav")
+async def debug_clip_wav() -> Response:
+    """Download/play the exact WAV clip last sent to Shazam for audio inspection."""
+    if not last_debug_wav:
+        return Response(status_code=404, headers=cors_headers())
+    return Response(content=last_debug_wav, media_type="audio/wav", headers=cors_headers({"Cache-Control": "no-store"}))
 
 
 @app.post("/api/recognize-clip")
