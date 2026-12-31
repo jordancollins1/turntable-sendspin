@@ -392,6 +392,12 @@ static void usb_capture_task(void*) {
                                          (currently_present ? cfg.absent_hold_ms : cfg.present_hold_ms) / 1000ULL;
             if (contrary_frames >= hold_frames) {
                 st.signal_present.store(loud, std::memory_order_relaxed);
+                if (loud) {
+                    // Remember exact needle-drop ring offset (plus 200ms attack margin) so Cast starts at note #1!
+                    mp3_stream_mark_signal_onset(cfg.present_hold_ms + 200);
+                } else {
+                    mp3_stream_clear_signal_onset();
+                }
                 contrary_frames = 0;
                 ESP_LOGI(TAG, "Line sense -> %s (RMS %.1f dBFS)", loud ? "PRESENT" : "ABSENT", rms_db);
             }

@@ -29,16 +29,36 @@ static constexpr uint16_t WAV_CHANNELS = 2;
 static constexpr uint16_t WAV_BITS = 16;
 static constexpr size_t PCM_FRAME_BYTES = WAV_CHANNELS * (WAV_BITS / 8);   // 4 bytes/frame
 static constexpr size_t PCM_RING_BYTES = 2 * 1024 * 1024;                   // 10.92 s in PSRAM (divisible by 4)
-static constexpr size_t PREROLL_BYTES = 288 * 1024;                         // 1.50 s instant burst for Cast group leader
+static constexpr size_t PREROLL_BYTES = 288 * 1024;                         // 1.50 s default instant pre-roll
+static constexpr size_t MAX_ONSET_REWIND_BYTES = 1056 * 1024;               // 5.50 s max needle-drop rewind (fits Unraid 6.9s queue)
 static constexpr size_t TX_CHUNK_SIZE = 8 * 1440;                           // 11520 B = exact 8x TCP MSS (60 ms PCM)
 static constexpr int MAX_CLIENTS = 4;
 
 // Lock-free single-producer (usb_cap) / multi-reader (wav_http) PSRAM ring
 static uint8_t* s_pcm_ring = nullptr;
 static std::atomic<uint64_t> s_pcm_write_pos{0};
+static std::atomic<uint64_t> s_onset_pos{0};
+static std::atomic<int64_t> s_onset_time_us{0};
 static std::atomic<int> s_active_listeners{0};
 static std::atomic<uint32_t> s_tx_bytes_total{0};
 static std::atomic<uint32_t> s_lag_snaps{0};
+
+void mp3_stream_mark_signal_onset(uint32_t lookback_ms) {
+    const uint64_t w = s_pcm_write_pos.load(std::memory_order_acquire);
+    uint32_t sr = app_state().sample_rate;
+    if (sr == 0) sr = WAV_SAMPLE_RATE;
+    uint64_t lookback_bytes = (static_cast<uint64_t>(sr) * PCM_FRAME_BYTES * lookback_ms) / 1000ULL;
+    lookback_bytes = std::min<uint64_t>(lookback_bytes, MAX_ONSET_REWIND_BYTES);
+    lookback_bytes &= ~(static_cast<uint64_t>(PCM_FRAME_BYTES) - 1);
+    const uint64_t onset = (w > lookback_bytes) ? (w - lookback_bytes) : 0;
+    s_onset_pos.store(onset, std::memory_order_release);
+    s_onset_time_us.store(esp_timer_get_time(), std::memory_order_release);
+}
+
+void mp3_stream_clear_signal_onset() {
+    s_onset_pos.store(0, std::memory_order_release);
+    s_onset_time_us.store(0, std::memory_order_release);
+}
 
 void mp3_stream_write_audio(const uint8_t* pcm_bytes, size_t len) {
     if (!s_pcm_ring || !pcm_bytes || len == 0) return;
@@ -286,14 +306,32 @@ static void wav_http_server_task(void*) {
                         c.header_done = true;
                         c.last_send_us = now_us;
 
-                        // Frame-aligned 0.75s pre-roll fills Chrome & Google Cast jitter buffers immediately
+                        // Rewind back to needle drop (up to 5.5s) for the first Cast listener so Track 1 intro isn't clipped!
                         uint64_t w = s_pcm_write_pos.load(std::memory_order_acquire);
                         uint64_t avail = std::min<uint64_t>(w, PCM_RING_BYTES - 16384);
                         uint64_t back = std::min<uint64_t>(avail, PREROLL_BYTES);
+
+                        const uint64_t onset = s_onset_pos.load(std::memory_order_acquire);
+                        const int64_t onset_ts = s_onset_time_us.load(std::memory_order_acquire);
+                        bool used_onset = false;
+                        if (onset > 0 && w > onset && (now_us - onset_ts) < 9'000'000LL) {
+                            uint64_t onset_back = std::min<uint64_t>(w - onset, MAX_ONSET_REWIND_BYTES);
+                            onset_back = std::min<uint64_t>(onset_back, avail);
+                            if (onset_back > back) {
+                                back = onset_back;
+                                used_onset = true;
+                            }
+                            // Consume onset marker so later secondary tabs start near live head
+                            s_onset_pos.store(0, std::memory_order_release);
+                        }
+
                         back &= ~(static_cast<uint64_t>(PCM_FRAME_BYTES) - 1);
                         c.read_pos = w - back;
-                        ESP_LOGI(TAG, "WAV listener streaming (slot %d, %lu Hz, pre-roll=%u KB)",
-                                 i, static_cast<unsigned long>(sr), static_cast<unsigned>(back / 1024));
+                        const double rewind_s = static_cast<double>(back) / static_cast<double>(sr * PCM_FRAME_BYTES);
+                        ESP_LOGI(TAG, "WAV listener streaming (slot %d, %lu Hz, %s=%.2fs / %u KB)",
+                                 i, static_cast<unsigned long>(sr),
+                                 used_onset ? "needle-drop rewind" : "pre-roll",
+                                 rewind_s, static_cast<unsigned>(back / 1024));
                     }
                 } else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
                     close_client(c);
