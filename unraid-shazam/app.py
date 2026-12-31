@@ -73,6 +73,7 @@ class Settings:
     acrcloud_access_key = os.getenv("ACRCLOUD_ACCESS_KEY", "").strip()
     acrcloud_access_secret = os.getenv("ACRCLOUD_ACCESS_SECRET", "").strip()
     recognize_clip_sec = float(os.getenv("RECOGNIZE_CLIP_SEC", "11.5"))
+    shazam_country = os.getenv("SHAZAM_COUNTRY", "US").strip().upper() or "US"
 
 
 settings = Settings()
@@ -473,17 +474,24 @@ async def _recognize_acrcloud(audio_bytes: bytes, acr_cfg: dict[str, str]) -> di
         return None
 
 
+async def _try_shazam(wav_bytes: bytes, country: str = "US", timeout_s: float = 15.0) -> tuple[dict[str, str] | None, str]:
+    from shazamio import Shazam
+    shazam = Shazam(language="en-US", endpoint_country=country)
+    recognize = getattr(shazam, "recognize", None) or shazam.recognize_song
+    try:
+        result = await asyncio.wait_for(recognize(wav_bytes), timeout=timeout_s)
+        return parse_shazam(result), _summarize_shazam_resp(result)
+    except Exception as exc:
+        return None, f"err:{exc}"
+
+
 async def _recognize_worker_async(
     audio_bytes: bytes,
     art_size: int,
     prev_art_url: str,
     acr_cfg: dict[str, str],
+    shazam_country: str = "US",
 ) -> dict[str, Any]:
-    from shazamio import Shazam
-    # Fresh Shazam() per asyncio.run() so aiohttp sessions are never bound to a closed event loop!
-    shazam = Shazam()
-    recognize = getattr(shazam, "recognize", None) or shazam.recognize_song
-
     # Decode to clean 65 Hz high-pass 16 kHz mono PCM and build a pristine 44-byte WAV header
     pcm = _decode_to_clean_pcm16(audio_bytes, left_only=False)
     clean_wav = _wrap_pcm16_wav(pcm, 16000) if pcm else audio_bytes
@@ -497,26 +505,27 @@ async def _recognize_worker_async(
     source = "Shazam"
     match: dict[str, str] | None = None
 
-    # Pass 1: Full clip (~11.5s) through Shazam
-    try:
-        result = await asyncio.wait_for(recognize(clean_wav), timeout=20)
-        diag["pass1"] = _summarize_shazam_resp(result)
-        match = parse_shazam(result)
-    except Exception as exc:
-        diag["pass1"] = f"err:{exc}"
+    # Pass 1: Full clip (~11.5s) at nominal speed with configured North American region (not shazamio's default GB!)
+    match, diag["pass1"] = await _try_shazam(clean_wav, country=shazam_country, timeout_s=20.0)
 
-    # Pass 2: Left-channel-only tail (~7s) — beats both quiet intros AND any L/R cartridge phase cancellation!
-    if not match:
-        pcm_l = _decode_to_clean_pcm16(audio_bytes, left_only=True)
-        if pcm_l:
-            tail_l = pcm_l[-int(7.0 * 32000) :] if len(pcm_l) > int(7.5 * 32000) else pcm_l
-            tail_wav = _wrap_pcm16_wav(tail_l, 16000)
-            try:
-                result = await asyncio.wait_for(recognize(tail_wav), timeout=15)
-                diag["pass2_left"] = _summarize_shazam_resp(result)
-                match = parse_shazam(result)
-            except Exception as exc:
-                diag["pass2_left"] = f"err:{exc}"
+    # Pass 2 (parallel rescue on miss, ~0.4s total):
+    #   - Alternate region (CA if US, else US) on tail window
+    #   - -1.8% speed compensation (turntable running slightly fast)
+    #   - +1.8% speed compensation (turntable running slightly slow)
+    if not match and pcm:
+        alt_country = "CA" if shazam_country != "CA" else "US"
+        tail_pcm = pcm[-int(8.0 * 32000) :] if len(pcm) > int(8.5 * 32000) else pcm
+        candidates = [
+            (f"alt_{alt_country}", _wrap_pcm16_wav(tail_pcm, 16000), alt_country),
+            ("pitch_-1.8%", _wrap_pcm16_wav(pcm, 15712), shazam_country),
+            ("pitch_+1.8%", _wrap_pcm16_wav(pcm, 16288), shazam_country),
+        ]
+        results = await asyncio.gather(*(_try_shazam(w, country=c, timeout_s=15.0) for _, w, c in candidates))
+        for (label, _, _), (m, summary) in zip(candidates, results):
+            diag[label] = summary
+            if m and not match:
+                match = m
+                diag["won"] = label
 
     # Pass 3: Optional ACRCloud fallback (configured via ACRCLOUD_HOST/ACCESS_KEY/ACCESS_SECRET)
     if not match and acr_cfg.get("host"):
@@ -547,9 +556,10 @@ def _recognize_worker_sync(
     art_size: int,
     prev_art_url: str,
     acr_cfg: dict[str, str],
+    shazam_country: str = "US",
 ) -> dict[str, Any]:
     """Runs in a dedicated OS worker process so Shazam FFT & PIL never pause the MP3 Cast relay."""
-    return asyncio.run(_recognize_worker_async(audio_bytes, art_size, prev_art_url, acr_cfg))
+    return asyncio.run(_recognize_worker_async(audio_bytes, art_size, prev_art_url, acr_cfg, shazam_country))
 
 
 async def publish_to_ha() -> None:
@@ -688,6 +698,7 @@ async def _run_shazam_bytes(audio_bytes: bytes) -> JSONResponse:
                     settings.art_size,
                     now_playing["art_url"],
                     acr_cfg,
+                    settings.shazam_country,
                 )
             except BrokenProcessPool:
                 _shazam_pool = None
@@ -698,6 +709,7 @@ async def _run_shazam_bytes(audio_bytes: bytes) -> JSONResponse:
                     settings.art_size,
                     now_playing["art_url"],
                     acr_cfg,
+                    settings.shazam_country,
                 )
 
             if res.get("debug_wav"):
