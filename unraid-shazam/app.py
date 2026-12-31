@@ -18,16 +18,21 @@ Architecture:
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 import contextlib
+import hashlib
+import hmac
 import html
 import io
 import logging
 import multiprocessing
 import os
 import re
+import subprocess
+import time
 from typing import Any
 
 import httpx
@@ -61,6 +66,12 @@ class Settings:
     cast_app_id = os.getenv("CAST_APP_ID", "").strip()
     cast_group_name = os.getenv("CAST_GROUP_NAME", "All Speakers").strip()
     cast_public_url = os.getenv("CAST_PUBLIC_URL", "").rstrip("/")
+
+    # Optional ACRCloud automatic fallback (free developer tier; great for vinyl pitch drift & deep cuts)
+    acrcloud_host = os.getenv("ACRCLOUD_HOST", "").strip()
+    acrcloud_access_key = os.getenv("ACRCLOUD_ACCESS_KEY", "").strip()
+    acrcloud_access_secret = os.getenv("ACRCLOUD_ACCESS_SECRET", "").strip()
+    recognize_clip_sec = float(os.getenv("RECOGNIZE_CLIP_SEC", "9.0"))
 
 
 settings = Settings()
@@ -102,7 +113,7 @@ class Mp3RelayHub:
 
     def __init__(self) -> None:
         self._clients: set[asyncio.Queue[bytes]] = set()
-        self._history: deque[bytes] = deque(maxlen=96)  # ~6.9s rolling MP3 history (for instant pre-roll & live Shazam)
+        self._history: deque[bytes] = deque(maxlen=180)  # ~13.0s rolling MP3 history (instant pre-roll & 9s live Shazam)
         self._running: bool = False
         self._proc: asyncio.subprocess.Process | None = None
         self._pump_task: asyncio.Task[None] | None = None
@@ -113,13 +124,13 @@ class Mp3RelayHub:
     def listener_count(self) -> int:
         return len(self._clients)
 
-    def snapshot_mp3(self, seconds: float = 5.0) -> bytes:
-        """Grab recent MP3 frames directly from RAM so Shazam needs zero ESP32 Wi-Fi upload."""
+    def snapshot_mp3(self, seconds: float = 9.0) -> bytes:
+        """Grab up to `seconds` of recent self-contained MP3 frames from RAM (zero ESP32 Wi-Fi upload)."""
         if not self._running or not self._history:
             return b""
         # Each chunk is 3 * 768 B = 2304 B = 72 ms @ 256 kbps / 48 kHz
-        needed = max(40, int(seconds / 0.072))
-        if len(self._history) < min(needed, 50):
+        needed = max(62, int(seconds / 0.072))
+        if len(self._history) < 62:  # Need at least ~4.5s buffered before recognizing
             return b""
         chunks = list(self._history)[-needed:]
         return b"".join(chunks)
@@ -202,6 +213,7 @@ class Mp3RelayHub:
             "-vn",
             "-c:a", "libmp3lame",
             "-b:a", settings.mp3_bitrate,
+            "-reservoir", "0",
             "-ar", "48000",
             "-ac", "2",
             "-write_xing", "0",
@@ -309,16 +321,156 @@ async def fetch_art_variants(url: str, art_size: int = 160) -> tuple[bytes, byte
         return b"", b""
 
 
-async def _recognize_worker_async(audio_bytes: bytes, art_size: int, prev_art_url: str) -> dict[str, Any]:
+def _clean_audio_to_wav(audio_bytes: bytes) -> bytes:
+    """Transcode live MP3/WAV into clean 16 kHz mono WAV with 65 Hz high-pass (strips vinyl rumble/60 Hz hum)."""
+    is_wav = audio_bytes[:4] == b"RIFF"
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
+    if not is_wav:
+        cmd += ["-f", "mp3"]
+    cmd += [
+        "-i", "pipe:0",
+        "-af", "highpass=f=65",
+        "-ac", "1",
+        "-ar", "16000",
+        "-f", "wav",
+        "pipe:1",
+    ]
+    try:
+        proc = subprocess.run(cmd, input=audio_bytes, capture_output=True, timeout=6, check=False)
+        if proc.returncode == 0 and len(proc.stdout) > 16000:
+            return proc.stdout
+    except Exception:
+        pass
+    return audio_bytes
+
+
+def _slice_wav_tail(wav_bytes: bytes, tail_seconds: float = 5.5) -> bytes:
+    """Extract the last `tail_seconds` of a 16 kHz / 16-bit mono WAV for a shifted-offset Shazam retry."""
+    if wav_bytes[:4] != b"RIFF" or len(wav_bytes) < 44:
+        return b""
+    pcm = wav_bytes[44:]
+    want_bytes = int(tail_seconds * 16000 * 2)
+    if len(pcm) <= want_bytes + 16000:  # Only worth retrying if at least 0.5s shifted
+        return b""
+    sub = pcm[-want_bytes:]
+    hdr = bytearray(wav_bytes[:44])
+    data_sz = len(sub)
+    riff_sz = 36 + data_sz
+    hdr[4:8] = riff_sz.to_bytes(4, "little")
+    hdr[40:44] = data_sz.to_bytes(4, "little")
+    return bytes(hdr) + sub
+
+
+async def _lookup_itunes_art(artist: str, title: str) -> str:
+    """Fetch 600x600 cover art from the free iTunes Search API when ACRCloud identifies a track."""
+    q = f"{artist} {title}".strip()
+    if not q:
+        return ""
+    try:
+        async with httpx.AsyncClient(timeout=5) as client:
+            resp = await client.get(
+                "https://itunes.apple.com/search",
+                params={"term": q, "entity": "song", "limit": 1},
+            )
+            resp.raise_for_status()
+            items = resp.json().get("results") or []
+            if items:
+                art = str(items[0].get("artworkUrl100") or "")
+                return small_art_url(art, size=600) if art else ""
+    except Exception:
+        pass
+    return ""
+
+
+async def _recognize_acrcloud(audio_bytes: bytes, acr_cfg: dict[str, str]) -> dict[str, str] | None:
+    """Optional ACRCloud REST v1 fallback (highly tolerant of vinyl speed/pitch drift and crackle)."""
+    host = acr_cfg.get("host", "")
+    key = acr_cfg.get("key", "")
+    secret = acr_cfg.get("secret", "")
+    if not (host and key and secret):
+        return None
+    ts = str(int(time.time()))
+    sig_str = f"POST\n/v1/identify\n{key}\naudio\n1\n{ts}"
+    sig = base64.b64encode(hmac.new(secret.encode("utf-8"), sig_str.encode("utf-8"), hashlib.sha1).digest()).decode("ascii")
+    url = host if host.startswith("http") else f"https://{host}/v1/identify"
+    if not url.endswith("/v1/identify"):
+        url = url.rstrip("/") + "/v1/identify"
+    try:
+        async with httpx.AsyncClient(timeout=12) as client:
+            resp = await client.post(
+                url,
+                data={
+                    "access_key": key,
+                    "sample_bytes": str(len(audio_bytes)),
+                    "timestamp": ts,
+                    "signature": sig,
+                    "data_type": "audio",
+                    "signature_version": "1",
+                },
+                files={"sample": ("clip.wav", audio_bytes, "audio/wav")},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        music = ((data.get("metadata") or {}).get("music") or [])
+        if not music:
+            return None
+        top = music[0]
+        title = str(top.get("title") or "").strip()
+        artists = top.get("artists") or []
+        artist = ", ".join(str(a.get("name", "")).strip() for a in artists if a.get("name")).strip()
+        album = str((top.get("album") or {}).get("name") or "").strip()
+        if not title:
+            return None
+        art_url = await _lookup_itunes_art(artist, title)
+        return {"title": title, "artist": artist, "album": album, "art_url": art_url}
+    except Exception as exc:
+        log.warning("ACRCloud fallback error: %s", exc)
+        return None
+
+
+async def _recognize_worker_async(
+    audio_bytes: bytes,
+    art_size: int,
+    prev_art_url: str,
+    acr_cfg: dict[str, str],
+) -> dict[str, Any]:
     global _worker_shazam
     if _worker_shazam is None:
         from shazamio import Shazam
         _worker_shazam = Shazam()
     recognize = getattr(_worker_shazam, "recognize", None) or _worker_shazam.recognize_song
-    result = await asyncio.wait_for(recognize(audio_bytes), timeout=25)
-    match = parse_shazam(result)
+
+    # Clean 65 Hz high-pass 16 kHz mono WAV strips turntable rumble & ensures deterministic decoding
+    clean_wav = _clean_audio_to_wav(audio_bytes)
+    source = "Shazam"
+    match: dict[str, str] | None = None
+
+    # Pass 1: Full clip (~9s) through Shazam
+    try:
+        result = await asyncio.wait_for(recognize(clean_wav), timeout=20)
+        match = parse_shazam(result)
+    except Exception as exc:
+        log.warning("Shazam pass 1 error: %s", exc)
+
+    # Pass 2: Shifted-offset tail window (~5.5s) in case the opening seconds were quiet intro/crackle
+    if not match:
+        tail_wav = _slice_wav_tail(clean_wav, tail_seconds=5.5)
+        if tail_wav:
+            try:
+                result = await asyncio.wait_for(recognize(tail_wav), timeout=15)
+                match = parse_shazam(result)
+            except Exception as exc:
+                log.warning("Shazam pass 2 error: %s", exc)
+
+    # Pass 3: Optional ACRCloud fallback (configured via ACRCLOUD_HOST/ACCESS_KEY/ACCESS_SECRET)
+    if not match and acr_cfg.get("host"):
+        match = await _recognize_acrcloud(clean_wav, acr_cfg)
+        if match:
+            source = "ACRCloud"
+
     if not match:
         return {"ok": False, "error": "No matching song found"}
+
     small_jpg = b""
     hq_jpg = b""
     if match["art_url"] and match["art_url"] != prev_art_url:
@@ -326,14 +478,20 @@ async def _recognize_worker_async(audio_bytes: bytes, art_size: int, prev_art_ur
     return {
         "ok": True,
         "match": match,
+        "source": source,
         "small_jpg": small_jpg,
         "hq_jpg": hq_jpg,
     }
 
 
-def _recognize_worker_sync(audio_bytes: bytes, art_size: int, prev_art_url: str) -> dict[str, Any]:
+def _recognize_worker_sync(
+    audio_bytes: bytes,
+    art_size: int,
+    prev_art_url: str,
+    acr_cfg: dict[str, str],
+) -> dict[str, Any]:
     """Runs in a dedicated OS worker process so Shazam FFT & PIL never pause the MP3 Cast relay."""
-    return asyncio.run(_recognize_worker_async(audio_bytes, art_size, prev_art_url))
+    return asyncio.run(_recognize_worker_async(audio_bytes, art_size, prev_art_url, acr_cfg))
 
 
 async def publish_to_ha() -> None:
@@ -391,6 +549,9 @@ async def health() -> JSONResponse:
             "mp3_listeners": mp3_hub.listener_count,
             "esp32_stream_url": settings.esp32_stream_url,
             "mp3_bitrate": settings.mp3_bitrate,
+            "acrcloud_enabled": bool(
+                settings.acrcloud_host and settings.acrcloud_access_key and settings.acrcloud_access_secret
+            ),
         },
         headers=cors_headers({"Cache-Control": "no-store"}),
     )
@@ -448,6 +609,11 @@ async def stream_mp3(request: Request) -> StreamingResponse:
 
 async def _run_shazam_bytes(audio_bytes: bytes) -> JSONResponse:
     global cached_art_jpeg, cached_art_hq_jpeg, _shazam_pool
+    acr_cfg = {
+        "host": settings.acrcloud_host,
+        "key": settings.acrcloud_access_key,
+        "secret": settings.acrcloud_access_secret,
+    }
     async with recognize_lock:
         try:
             loop = asyncio.get_running_loop()
@@ -458,6 +624,7 @@ async def _run_shazam_bytes(audio_bytes: bytes) -> JSONResponse:
                     audio_bytes,
                     settings.art_size,
                     now_playing["art_url"],
+                    acr_cfg,
                 )
             except BrokenProcessPool:
                 _shazam_pool = None
@@ -467,12 +634,14 @@ async def _run_shazam_bytes(audio_bytes: bytes) -> JSONResponse:
                     audio_bytes,
                     settings.art_size,
                     now_playing["art_url"],
+                    acr_cfg,
                 )
 
             if not res.get("ok"):
-                return JSONResponse({"ok": False, "error": res.get("error", "No matching song found")})
+                return JSONResponse({"ok": False, "error": res.get("error", "No matching song found")}, headers=cors_headers())
 
             match = res["match"]
+            source = str(res.get("source") or "Shazam")
             small_jpg: bytes = res.get("small_jpg", b"")
             hq_jpg: bytes = res.get("hq_jpg", b"")
             if small_jpg:
@@ -480,8 +649,8 @@ async def _run_shazam_bytes(audio_bytes: bytes) -> JSONResponse:
                 cached_art_hq_jpeg = hq_jpg or small_jpg
                 now_playing["art_version"] += 1
 
-            now_playing.update({**match, "source": "Shazam"})
-            log.info("Recognized: %s - %s (%s)", match["artist"], match["title"], match["album"])
+            now_playing.update({**match, "source": source})
+            log.info("Recognized (%s): %s - %s (%s)", source, match["artist"], match["title"], match["album"])
             await publish_to_ha()
 
             art_path = f"/api/art/current.jpg?v={now_playing['art_version']}" if cached_art_jpeg else ""
@@ -491,13 +660,14 @@ async def _run_shazam_bytes(audio_bytes: bytes) -> JSONResponse:
                     "title": now_playing["title"],
                     "artist": now_playing["artist"],
                     "album": now_playing["album"],
+                    "source": source,
                     "art_path": art_path,
                     "art_version": now_playing["art_version"],
                 },
                 headers=cors_headers(),
             )
         except Exception as exc:
-            log.exception("Shazam recognition failed")
+            log.exception("Recognition failed")
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=502, headers=cors_headers())
 
 
@@ -506,7 +676,7 @@ async def recognize_clip(request: Request) -> JSONResponse:
     wav_bytes = await request.body()
     if len(wav_bytes) < 32000:
         # Allow 0-byte trigger to fingerprint directly from the live MP3 relay buffer!
-        live = mp3_hub.snapshot_mp3(5.0)
+        live = mp3_hub.snapshot_mp3(settings.recognize_clip_sec)
         if len(live) >= 32000:
             return await _run_shazam_bytes(live)
         return JSONResponse({"ok": False, "error": "Clip too short"}, status_code=400, headers=cors_headers())
@@ -515,8 +685,8 @@ async def recognize_clip(request: Request) -> JSONResponse:
 
 @app.post("/api/recognize-live")
 async def recognize_live() -> JSONResponse:
-    """Fingerprint directly from Unraid's already-buffered MP3 relay (zero ESP32 Wi-Fi upload!)."""
-    live = mp3_hub.snapshot_mp3(5.0)
+    """Fingerprint up to 9s directly from Unraid's live MP3 relay (zero ESP32 Wi-Fi upload!)."""
+    live = mp3_hub.snapshot_mp3(settings.recognize_clip_sec)
     if len(live) < 32000:
         return JSONResponse({"ok": False, "error": "Live stream buffer not ready yet"}, status_code=409, headers=cors_headers())
     return await _run_shazam_bytes(live)
