@@ -6,6 +6,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
@@ -327,6 +328,8 @@ static void wav_http_server_task(void*) {
 
                         back &= ~(static_cast<uint64_t>(PCM_FRAME_BYTES) - 1);
                         c.read_pos = w - back;
+                        // Guarantee Wi-Fi radio is wide awake (zero 307ms modem sleep) before streaming PCM
+                        esp_wifi_set_ps(WIFI_PS_NONE);
                         const double rewind_s = static_cast<double>(back) / static_cast<double>(sr * PCM_FRAME_BYTES);
                         ESP_LOGI(TAG, "WAV listener streaming (slot %d, %lu Hz, %s=%.2fs / %u KB)",
                                  i, static_cast<unsigned long>(sr),
@@ -421,8 +424,10 @@ static void wav_http_server_task(void*) {
                 const uint32_t snaps_now = s_lag_snaps.load(std::memory_order_relaxed);
                 const double elapsed_s = static_cast<double>(now_us - stat_start_us) / 1'000'000.0;
                 const double kbps = static_cast<double>(tx_now - stat_last_tx) / (1024.0 * elapsed_s);
-                ESP_LOGI(TAG, "WAV stats (10s): listeners=%d, rate=%.1f KB/s, snaps=%lu",
-                         count, kbps, static_cast<unsigned long>(snaps_now - stat_last_snaps));
+                wifi_ap_record_t ap{};
+                int rssi = (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) ? ap.rssi : 0;
+                ESP_LOGI(TAG, "WAV stats (10s): listeners=%d, rate=%.1f KB/s, snaps=%lu, rssi=%d dBm",
+                         count, kbps, static_cast<unsigned long>(snaps_now - stat_last_snaps), rssi);
                 stat_start_us = now_us;
                 stat_last_tx = tx_now;
                 stat_last_snaps = snaps_now;

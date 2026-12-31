@@ -152,9 +152,14 @@ static void wifi_event_handler(void*, esp_event_base_t base, int32_t id, void* d
     auto& st = app_state();
 
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
+        esp_wifi_set_ps(WIFI_PS_NONE);
         if (!st.ap_mode.load()) {
             esp_wifi_connect();
         }
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
+        // Re-assert WIFI_PS_NONE on EVERY (re-)association so WPA3 rekeys/roams NEVER re-enable 307ms modem sleep!
+        esp_wifi_set_ps(WIFI_PS_NONE);
+        ESP_LOGI(TAG, "Wi-Fi STA associated (power-save OFF)");
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         st.wifi_connected.store(false);
         if (st.ap_mode.load()) {
@@ -217,9 +222,11 @@ void wifi_portal_init() {
     sta_cfg.sta.threshold.authmode = cfg.wifi_pass.empty() ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta_cfg));
     ESP_ERROR_CHECK(esp_wifi_start());
-    ESP_LOGI(TAG, "Connecting to Wi-Fi SSID '%s'...", cfg.wifi_ssid.c_str());
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    ESP_LOGI(TAG, "Connecting to Wi-Fi SSID '%s' (802.11g/n, power-save OFF)...", cfg.wifi_ssid.c_str());
 }
 
 bool wifi_portal_is_connected() {
