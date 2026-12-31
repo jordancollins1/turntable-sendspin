@@ -30,6 +30,7 @@ import io
 import logging
 import multiprocessing
 import os
+import random
 import re
 import struct
 import subprocess
@@ -39,7 +40,7 @@ from typing import Any
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 import uvicorn
 
 logging.basicConfig(
@@ -72,7 +73,7 @@ class Settings:
     acrcloud_host = os.getenv("ACRCLOUD_HOST", "").strip()
     acrcloud_access_key = os.getenv("ACRCLOUD_ACCESS_KEY", "").strip()
     acrcloud_access_secret = os.getenv("ACRCLOUD_ACCESS_SECRET", "").strip()
-    recognize_clip_sec = float(os.getenv("RECOGNIZE_CLIP_SEC", "11.5"))
+    recognize_clip_sec = float(os.getenv("RECOGNIZE_CLIP_SEC", "12.0"))
     shazam_country = os.getenv("SHAZAM_COUNTRY", "US").strip().upper() or "US"
 
 
@@ -86,12 +87,147 @@ now_playing: dict[str, Any] = {
     "art_url": "",
     "art_version": 0,
     "source": "idle",
+    "is_mystery": False,
 }
 cached_art_jpeg: bytes = b""
 cached_art_hq_jpeg: bytes = b""
 last_debug_wav: bytes = b""
+last_mystery_idx: int = -1
 recognize_lock = asyncio.Lock()
 _shazam_pool: ProcessPoolExecutor | None = None
+
+MYSTERY_TRACKS: list[tuple[str, str, str]] = [
+    ("Mystery Groove #42", "The Unshazamables", "Too Obscure for Algorithms"),
+    ("404: Song Not Found", "Vinyl Purists Anonymous", "Shazam Shrugged"),
+    ("Definitely a Banger", "DJ Blank Label", "Trust Me Bro (LP)"),
+    ("Stumped the Robot", "Certified Deep Cut", "100% Pure Analog Mystery"),
+    ("Your Guess Is Good", "The Unknown Pressing", "Basement Bootleg Vol. 1"),
+    ("Too Indie for Apple", "Gatekeeper's Delight", "Only 12 Copies Pressed"),
+    ("Shazam Took a Break", "Analog Gremlins", "No Metadata Needed"),
+    ("Who Even Is This?", "Crate Digger's Trophy", "Found in the $1 Bin"),
+    ("Track ? (Side A-ish)", "The Phantom Needle", "Check the Record Sleeve"),
+    ("Algorithm Defeated", "Analog Supremacy", "Robots Can't Dance"),
+    ("Secret Bonus Track", "Hidden Groove Society", "Read the Liner Notes"),
+    ("Certified Hipster Cut", "You Wouldn't Know Them", "Pressed on Recycled Wax"),
+    ("Shazam Is Confused", "The Crackling Classics", "Dust, Pop & Glory"),
+    ("Unlisted Masterpiece", "DJ Shrug", "Look at the Jacket"),
+    ("Too Cool for Cloud", "Offline Forever", "Streaming Could Never"),
+    ("Audio Enigma #7", "The Spinning Question", "33 RPM of Pure Mystery"),
+    ("Wait, I Know This!", "Tip of My Stylus", "Give Me a Second..."),
+    ("No Match, Still Fire", "The Lost Acetate", "Rare Pressings Only"),
+    ("Glitch in the Groove", "Captain Vinyl", "Analog Beats AI"),
+    ("Songs AI Can't Hear", "Human Ears Only", "Certified Organic Audio"),
+    ("Not on Spotify", "The Vinyl Underground", "Physical Media Wins"),
+    ("Mystery Jam Session", "The Uncredited Band", "Recorded Live Somewhere"),
+    ("Shazam Needs Coffee", "Sleepy Algorithm", "Try Again Next Chorus"),
+    ("Ghost in the Grooves", "Haunted Turntable", "Spooky Warmth Edition"),
+    ("Name That Tune!", "Your Turntable", "No Lifelines Remaining"),
+    ("Untitled B-Side", "The Forgotten Gems", "Flip the Sleeve Over"),
+    ("Top Secret Pressing", "Classified Audio", "Clearance Level: Vinyl"),
+    ("Wait... Is This Jazz?", "Genre: Probably Good", "Shazam Left the Chat"),
+    ("Too Much Warmth", "Analog Overload", "Digital Brain Melted"),
+    ("Outsmarted the Cloud", "Needle & Thread", "Zero Bits Harmed"),
+    ("Who Put This On?", "Blame the DJ", "Mystery Crate Edition"),
+    ("Groove With No Name", "The Nameless Wonders", "Just Vibe With It"),
+    ("Shazam Said IDK", "Literally Nobody Knows", "Ask Your Cool Uncle"),
+    ("Deepest Cut Alive", "Subterranean Wax", "Too Underground for Wi-Fi"),
+    ("Buffering My Memory", "Dial-Up Shazam", "Still Thinking..."),
+    ("Not Nickelback", "Probably Great Music", "Source: Just Vibes"),
+    ("Uncharted Vinyl", "Here Be Dragons", "Off the Digital Map"),
+    ("Plot Twist: It Slaps", "The Mystery Quartet", "No Spoilers Edition"),
+    ("Shazam Is Baffled", "The Analog Outlaws", "Wanted: Track Title"),
+    ("Limited Edition ???", "The White Label Club", "Hand-Numbered #001"),
+    ("Ask Siri? Nevermind.", "The Unindexed", "Pure Unfiltered Wax"),
+    ("Lost in the Static", "Surface Noise Symphony", "Needs a Carbon Brush"),
+    ("Certified Head-Nodder", "Unknown Genius", "Banger Status: Alleged"),
+    ("Mystery LP #99", "The Thrift Store Find", "Best $2 Ever Spent"),
+    ("Shazam Went Outside", "Touch Grass Records", "Listen With Your Ears"),
+    ("Too Raw for Servers", "Pure Cartridge Energy", "No Metadata Zone"),
+    ("Guess the Band!", "Winner Gets Nothing", "Living Room Trivia"),
+    ("Dusty Shelf Classic", "The Forgotten Sleeves", "Back of the Crate"),
+    ("Even Google Gave Up", "The Unsearchable", "100% Mystery Press"),
+    ("Spinning Good Stuff", "Your Friendly Turntable", "Read the Label Yourself!"),
+]
+
+MYSTERY_PALETTES: list[tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int], str]] = [
+    ((22, 26, 36), (235, 178, 62), (245, 238, 220), "MYSTERY PRESSING"),
+    ((28, 19, 24), (229, 98, 72), (248, 235, 222), "CERTIFIED DEEP CUT"),
+    ((16, 34, 34), (78, 205, 184), (236, 247, 244), "UNIDENTIFIED WAX"),
+    ((32, 24, 16), (218, 146, 54), (250, 241, 224), "SHAZAM SHRUGGED"),
+    ((24, 22, 42), (176, 134, 255), (242, 238, 255), "WHITE LABEL LP"),
+    ((24, 33, 22), (156, 208, 92), (240, 247, 232), "404 NOT FOUND"),
+]
+
+
+def render_mystery_art_variants(seed_idx: int, art_size: int = 160) -> tuple[bytes, bytes]:
+    """Generate crisp retro vinyl '?' album art in 160x160 (ESP32) and 600x600 (Kiosk/Nest Hub)."""
+    bg, accent, cream, banner = MYSTERY_PALETTES[seed_idx % len(MYSTERY_PALETTES)]
+    size = 600
+    img = Image.new("RGB", (size, size), bg)
+    draw = ImageDraw.Draw(img)
+
+    # Subtle sleeve border & vintage corner accents
+    draw.rectangle([16, 16, size - 16, size - 16], outline=(accent[0] // 2, accent[1] // 2, accent[2] // 2), width=3)
+
+    # Top retro header pill
+    draw.rounded_rectangle([90, 36, size - 90, 96], radius=30, fill=accent)
+    try:
+        font_hdr = ImageFont.load_default(size=28)
+        font_q = ImageFont.load_default(size=140)
+        font_sub = ImageFont.load_default(size=24)
+    except TypeError:
+        font_hdr = ImageFont.load_default()
+        font_q = font_hdr
+        font_sub = font_hdr
+
+    bbox = draw.textbbox((0, 0), banner, font=font_hdr)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    draw.text(((size - tw) // 2, 66 - th // 2 - 2), banner, fill=bg, font=font_hdr)
+
+    # Big black vinyl disc in center
+    cx, cy = size // 2, 325
+    r_disc = 198
+    draw.ellipse([cx - r_disc, cy - r_disc, cx + r_disc, cy + r_disc], fill=(14, 15, 18), outline=(55, 58, 66), width=4)
+
+    # Concentric vinyl grooves
+    for gr in range(182, 92, -11):
+        shade = 34 if (gr // 11) % 2 == 0 else 24
+        draw.ellipse([cx - gr, cy - gr, cx + gr, cy + gr], outline=(shade, shade + 2, shade + 6), width=2)
+
+    # Glossy vinyl highlight arcs
+    draw.arc([cx - 175, cy - 175, cx + 175, cy + 175], start=210, end=255, fill=(78, 82, 92), width=6)
+    draw.arc([cx - 175, cy - 175, cx + 175, cy + 175], start=30, end=75, fill=(78, 82, 92), width=6)
+
+    # Colorful center record label
+    r_lbl = 86
+    draw.ellipse([cx - r_lbl, cy - r_lbl, cx + r_lbl, cy + r_lbl], fill=accent, outline=cream, width=4)
+    draw.ellipse([cx - 72, cy - 72, cx + 72, cy + 72], outline=bg, width=2)
+
+    # Giant bold '?' right on the label + tiny spindle dot
+    qb = draw.textbbox((0, 0), "?", font=font_q)
+    qw, qh = qb[2] - qb[0], qb[3] - qb[1]
+    draw.text((cx - qw // 2 - qb[0], cy - qh // 2 - qb[1] - 4), "?", fill=bg, font=font_q)
+
+    # Retro angled price/mystery sticker in bottom-right corner
+    draw.ellipse([442, 430, 562, 550], fill=cream, outline=bg, width=4)
+    sb = draw.textbbox((0, 0), "IDK LP", font=font_sub)
+    sw, sh = sb[2] - sb[0], sb[3] - sb[1]
+    draw.text((502 - sw // 2 - sb[0], 490 - sh // 2 - sb[1]), "IDK LP", fill=bg, font=font_sub)
+
+    # Bottom caption
+    foot = "33 1/3 RPM  *  SIDE ?"
+    fb = draw.textbbox((0, 0), foot, font=font_sub)
+    fw = fb[2] - fb[0]
+    draw.text(((size - fw) // 2, 542), foot, fill=cream, font=font_sub)
+
+    out_hq = io.BytesIO()
+    img.save(out_hq, format="JPEG", quality=88, progressive=False, optimize=True)
+
+    img_small = img.resize((art_size, art_size), Image.Resampling.LANCZOS)
+    out_small = io.BytesIO()
+    img_small.save(out_small, format="JPEG", quality=84, progressive=False, optimize=True)
+
+    return out_small.getvalue(), out_hq.getvalue()
 
 
 def _get_shazam_pool() -> ProcessPoolExecutor:
@@ -115,7 +251,7 @@ class Mp3RelayHub:
 
     def __init__(self) -> None:
         self._clients: set[asyncio.Queue[bytes]] = set()
-        self._history: deque[bytes] = deque(maxlen=200)  # ~14.4s rolling MP3 history (instant pre-roll & 11.5s live Shazam)
+        self._history: deque[bytes] = deque(maxlen=220)  # ~15.8s rolling MP3 history (instant pre-roll & 12s live Shazam)
         self._running: bool = False
         self._proc: asyncio.subprocess.Process | None = None
         self._pump_task: asyncio.Task[None] | None = None
@@ -278,20 +414,39 @@ def small_art_url(url: str, size: int = 170) -> str:
     return re.sub(r"/\d+x\d+[a-z]{0,2}\.(?:jpg|png)(?=$|\?)", f"/{size}x{size}bb.jpg", url)
 
 
-def parse_shazam(result: dict[str, Any] | None) -> dict[str, str] | None:
-    track = (result or {}).get("track")
+def _to_plain_dict(obj: Any) -> dict[str, Any]:
+    if isinstance(obj, dict):
+        return obj
+    if hasattr(obj, "model_dump"):
+        return obj.model_dump()
+    return {}
+
+
+def parse_shazam(result: Any) -> dict[str, str] | None:
+    data = _to_plain_dict(result)
+    track = data.get("track")
+    if track is not None and not isinstance(track, dict):
+        track = _to_plain_dict(track)
     if not track:
         return None
     album = ""
     for section in track.get("sections", []) or []:
-        for item in section.get("metadata", []) or []:
-            if item.get("title") == "Album":
-                album = str(item.get("text", ""))
+        sec = section if isinstance(section, dict) else _to_plain_dict(section)
+        for item in sec.get("metadata", []) or []:
+            it = item if isinstance(item, dict) else _to_plain_dict(item)
+            if it.get("title") == "Album":
+                album = str(it.get("text", ""))
     images = track.get("images") or {}
-    art = str(images.get("coverarthq") or images.get("coverart") or "")
+    if not isinstance(images, dict):
+        images = _to_plain_dict(images)
+    art = str(track.get("photo_url") or images.get("coverarthq") or images.get("coverart") or "")
+    title = str(track.get("title") or "").strip()
+    artist = str(track.get("subtitle") or track.get("artist") or "").strip()
+    if not title:
+        return None
     return {
-        "title": str(track.get("title", "")).strip(),
-        "artist": str(track.get("subtitle", "")).strip(),
+        "title": title,
+        "artist": artist,
         "album": album.strip(),
         "art_url": art.strip(),
     }
@@ -398,13 +553,14 @@ def _pcm16_stats(pcm: bytes) -> tuple[float, float, float]:
 
 
 def _summarize_shazam_resp(res: Any) -> str:
-    if not isinstance(res, dict):
+    data = _to_plain_dict(res)
+    if not data:
         return f"type={type(res).__name__}"
-    matches = res.get("matches")
+    matches = data.get("matches")
     m_len = len(matches) if isinstance(matches, list) else 0
-    retry = res.get("retryms")
-    has_track = bool(res.get("track"))
-    return f"keys={list(res.keys())} matches={m_len} track={has_track} retryms={retry}"
+    retry = data.get("retryms")
+    has_track = bool(data.get("track"))
+    return f"keys={list(data.keys())} matches={m_len} track={has_track} retryms={retry}"
 
 
 async def _lookup_itunes_art(artist: str, title: str) -> str:
@@ -477,10 +633,18 @@ async def _recognize_acrcloud(audio_bytes: bytes, acr_cfg: dict[str, str]) -> di
 async def _try_shazam(wav_bytes: bytes, country: str = "US", timeout_s: float = 15.0) -> tuple[dict[str, str] | None, str]:
     from shazamio import Shazam
     shazam = Shazam(language="en-US", endpoint_country=country)
-    recognize = getattr(shazam, "recognize", None) or shazam.recognize_song
     try:
-        result = await asyncio.wait_for(recognize(wav_bytes), timeout=timeout_s)
-        return parse_shazam(result), _summarize_shazam_resp(result)
+        if hasattr(shazam, "__aenter__"):
+            async with shazam as client:
+                recognize = getattr(client, "recognize", None) or client.recognize_song
+                result = await asyncio.wait_for(recognize(wav_bytes), timeout=timeout_s)
+        else:
+            recognize = getattr(shazam, "recognize", None) or shazam.recognize_song
+            result = await asyncio.wait_for(recognize(wav_bytes), timeout=timeout_s)
+        match = parse_shazam(result)
+        if match and not match["art_url"]:
+            match["art_url"] = await _lookup_itunes_art(match["artist"], match["title"])
+        return match, _summarize_shazam_resp(result)
     except Exception as exc:
         return None, f"err:{exc}"
 
@@ -680,8 +844,8 @@ async def stream_mp3(request: Request) -> StreamingResponse:
     )
 
 
-async def _run_shazam_bytes(audio_bytes: bytes) -> JSONResponse:
-    global cached_art_jpeg, cached_art_hq_jpeg, last_debug_wav, _shazam_pool
+async def _run_shazam_bytes(audio_bytes: bytes, manual: bool = False, base_url: str = "") -> JSONResponse:
+    global cached_art_jpeg, cached_art_hq_jpeg, last_debug_wav, last_mystery_idx, _shazam_pool
     acr_cfg = {
         "host": settings.acrcloud_host,
         "key": settings.acrcloud_access_key,
@@ -718,8 +882,53 @@ async def _run_shazam_bytes(audio_bytes: bytes) -> JSONResponse:
             diag = res.get("diag") or {}
             if not res.get("ok"):
                 log.info("No match (%s) diag=%s", res.get("error", "none"), diag)
+                # Never overwrite an already-identified real song on a mid-song miss!
+                has_real_song = bool(now_playing["title"]) and not now_playing.get("is_mystery", False)
+                if has_real_song:
+                    return JSONResponse(
+                        {"ok": False, "error": res.get("error", "No matching song found"), "diag": diag},
+                        headers=cors_headers(),
+                    )
+
+                # Show a funny mystery vinyl track + custom retro '?' cover art!
+                # Keep the same joke across automatic retries; roll a fresh one on first miss or manual button press.
+                if not now_playing["title"] or manual:
+                    choices = [i for i in range(len(MYSTERY_TRACKS)) if i != last_mystery_idx]
+                    idx = random.choice(choices)
+                    last_mystery_idx = idx
+                    title, artist, album = MYSTERY_TRACKS[idx]
+                    small_jpg, hq_jpg = await asyncio.to_thread(render_mystery_art_variants, idx, settings.art_size)
+                    cached_art_jpeg = small_jpg
+                    cached_art_hq_jpeg = hq_jpg
+                    now_playing["art_version"] += 1
+                    art_rel = f"/api/art/hq.jpg?v={now_playing['art_version']}"
+                    now_playing.update(
+                        {
+                            "title": title,
+                            "artist": artist,
+                            "album": album,
+                            "art_url": f"{base_url}{art_rel}" if base_url else art_rel,
+                            "source": "Mystery Vinyl",
+                            "is_mystery": True,
+                        }
+                    )
+                    log.info("Assigned mystery track #%d: %s - %s", idx + 1, artist, title)
+                    await publish_to_ha()
+
+                art_path = f"/api/art/current.jpg?v={now_playing['art_version']}" if cached_art_jpeg else ""
                 return JSONResponse(
-                    {"ok": False, "error": res.get("error", "No matching song found"), "diag": diag},
+                    {
+                        "ok": True,
+                        "matched": False,
+                        "is_mystery": True,
+                        "title": now_playing["title"],
+                        "artist": now_playing["artist"],
+                        "album": now_playing["album"],
+                        "source": now_playing["source"],
+                        "art_path": art_path,
+                        "art_version": now_playing["art_version"],
+                        "diag": diag,
+                    },
                     headers=cors_headers(),
                 )
 
@@ -732,7 +941,7 @@ async def _run_shazam_bytes(audio_bytes: bytes) -> JSONResponse:
                 cached_art_hq_jpeg = hq_jpg or small_jpg
                 now_playing["art_version"] += 1
 
-            now_playing.update({**match, "source": source})
+            now_playing.update({**match, "source": source, "is_mystery": False})
             log.info("Recognized (%s): %s - %s (%s) diag=%s", source, match["artist"], match["title"], match["album"], diag)
             await publish_to_ha()
 
@@ -740,6 +949,8 @@ async def _run_shazam_bytes(audio_bytes: bytes) -> JSONResponse:
             return JSONResponse(
                 {
                     "ok": True,
+                    "matched": True,
+                    "is_mystery": False,
                     "title": now_playing["title"],
                     "artist": now_playing["artist"],
                     "album": now_playing["album"],
@@ -763,24 +974,26 @@ async def debug_clip_wav() -> Response:
 
 
 @app.post("/api/recognize-clip")
-async def recognize_clip(request: Request) -> JSONResponse:
+async def recognize_clip(request: Request, manual: bool = False) -> JSONResponse:
+    base_url = str(request.base_url).rstrip("/")
     wav_bytes = await request.body()
     if len(wav_bytes) < 32000:
         # Allow 0-byte trigger to fingerprint directly from the live MP3 relay buffer!
         live = mp3_hub.snapshot_mp3(settings.recognize_clip_sec)
         if len(live) >= 32000:
-            return await _run_shazam_bytes(live)
+            return await _run_shazam_bytes(live, manual=manual, base_url=base_url)
         return JSONResponse({"ok": False, "error": "Clip too short"}, status_code=400, headers=cors_headers())
-    return await _run_shazam_bytes(wav_bytes)
+    return await _run_shazam_bytes(wav_bytes, manual=manual, base_url=base_url)
 
 
 @app.post("/api/recognize-live")
-async def recognize_live() -> JSONResponse:
-    """Fingerprint up to 9s directly from Unraid's live MP3 relay (zero ESP32 Wi-Fi upload!)."""
+async def recognize_live(request: Request, manual: bool = False) -> JSONResponse:
+    """Fingerprint up to 12s directly from Unraid's live MP3 relay (zero ESP32 Wi-Fi upload!)."""
+    base_url = str(request.base_url).rstrip("/")
     live = mp3_hub.snapshot_mp3(settings.recognize_clip_sec)
     if len(live) < 32000:
         return JSONResponse({"ok": False, "error": "Live stream buffer not ready yet"}, status_code=409, headers=cors_headers())
-    return await _run_shazam_bytes(live)
+    return await _run_shazam_bytes(live, manual=manual, base_url=base_url)
 
 
 @app.get("/api/art/current.jpg")
@@ -809,6 +1022,7 @@ async def set_manual_metadata(payload: dict[str, Any]) -> JSONResponse:
             "album": str(payload.get("album", "")).strip(),
             "art_url": "",
             "source": "manual",
+            "is_mystery": False,
         }
     )
     cached_art_jpeg = b""
@@ -820,7 +1034,7 @@ async def set_manual_metadata(payload: dict[str, Any]) -> JSONResponse:
 @app.delete("/api/metadata")
 async def clear_metadata() -> JSONResponse:
     global cached_art_jpeg, cached_art_hq_jpeg
-    now_playing.update({"title": "", "artist": "", "album": "", "art_url": "", "source": "idle"})
+    now_playing.update({"title": "", "artist": "", "album": "", "art_url": "", "source": "idle", "is_mystery": False})
     cached_art_jpeg = b""
     cached_art_hq_jpeg = b""
     await publish_to_ha()

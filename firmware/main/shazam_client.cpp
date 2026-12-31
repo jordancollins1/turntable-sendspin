@@ -189,14 +189,16 @@ static void clear_remote_metadata(const AppConfig& cfg) {
     esp_http_client_cleanup(cli);
 }
 
-static void run_recognition(const AppConfig& cfg) {
+// Returns true if a real song was matched (false on miss or funny mystery placeholder)
+static bool run_recognition(const AppConfig& cfg, bool manual) {
     if (cfg.shazam_url.empty() || !wifi_portal_is_connected()) {
-        return;
+        return false;
     }
 
     auto& st = app_state();
     st.recognizing.store(true);
     std::string base = trim_slash(cfg.shazam_url);
+    const std::string q_manual = manual ? "?manual=1" : "";
 
     std::vector<uint8_t> resp_body;
     resp_body.reserve(2048);
@@ -209,7 +211,7 @@ static void run_recognition(const AppConfig& cfg) {
     //    Uses 0 KB of ESP32 2.4 GHz Wi-Fi upload bandwidth; seamlessly falls back on 404/409.
     const bool has_stream_listener = st.mp3_listeners.load(std::memory_order_relaxed) > 0;
     if (has_stream_listener) {
-        std::string live_url = base + "/api/recognize-live";
+        std::string live_url = base + "/api/recognize-live" + q_manual;
         esp_http_client_config_t lcfg{};
         lcfg.url = live_url.c_str();
         lcfg.method = HTTP_METHOD_POST;
@@ -243,10 +245,10 @@ static void run_recognition(const AppConfig& cfg) {
             st.last_shazam_status = "Waiting for 5s of audio...";
             xSemaphoreGive(st.lock);
             st.recognizing.store(false);
-            return;
+            return false;
         }
 
-        std::string url = base + "/api/recognize-clip";
+        std::string url = base + "/api/recognize-clip" + q_manual;
         esp_http_client_config_t hcfg{};
         hcfg.url = url.c_str();
         hcfg.method = HTTP_METHOD_POST;
@@ -256,7 +258,7 @@ static void run_recognition(const AppConfig& cfg) {
         esp_http_client_handle_t cli = esp_http_client_init(&hcfg);
         if (!cli) {
             st.recognizing.store(false);
-            return;
+            return false;
         }
 
         esp_http_client_set_header(cli, "Content-Type", "audio/wav");
@@ -318,7 +320,7 @@ static void run_recognition(const AppConfig& cfg) {
         st.last_shazam_status = (err != ESP_OK) ? "Shazam server unreachable" : "No match found";
         xSemaphoreGive(st.lock);
         st.recognizing.store(false);
-        return;
+        return false;
     }
 
     JsonDocument doc;
@@ -326,7 +328,7 @@ static void run_recognition(const AppConfig& cfg) {
     if (jerr) {
         ESP_LOGW(TAG, "Invalid Shazam JSON: %s", jerr.c_str());
         st.recognizing.store(false);
-        return;
+        return false;
     }
 
     if (!doc["ok"].as<bool>()) {
@@ -335,12 +337,14 @@ static void run_recognition(const AppConfig& cfg) {
         st.last_shazam_status = emsg;
         xSemaphoreGive(st.lock);
         st.recognizing.store(false);
-        return;
+        return false;
     }
 
+    const bool is_mystery = doc["is_mystery"] | false;
     std::string title = doc["title"] | "";
     std::string artist = doc["artist"] | "";
     std::string album = doc["album"] | "";
+    std::string src = doc["source"] | (is_mystery ? "Mystery Vinyl" : "Shazam");
     std::string art_path = doc["art_path"] | "";
 
     bool art_changed = false;
@@ -354,11 +358,12 @@ static void run_recognition(const AppConfig& cfg) {
     st.track.title = title;
     st.track.artist = artist;
     st.track.album = album;
-    st.track.source = "Shazam";
-    st.last_shazam_status = "Matched: " + artist + " - " + title;
+    st.track.source = src;
+    st.last_shazam_status = is_mystery ? ("Mystery: " + title) : ("Matched: " + artist + " - " + title);
     xSemaphoreGive(st.lock);
 
-    ESP_LOGI(TAG, "Recognized: %s - %s (%s)", artist.c_str(), title.c_str(), album.c_str());
+    ESP_LOGI(TAG, "%s: %s - %s (%s)", is_mystery ? "Mystery placeholder" : "Recognized",
+             artist.c_str(), title.c_str(), album.c_str());
 
     if (art_changed && !full_art_url.empty()) {
         if (fetch_and_decode_art(full_art_url)) {
@@ -367,6 +372,7 @@ static void run_recognition(const AppConfig& cfg) {
     }
 
     st.recognizing.store(false);
+    return !is_mystery;
 }
 
 static void shazam_task(void*) {
@@ -374,6 +380,8 @@ static void shazam_task(void*) {
     int64_t signal_started_us = 0;
     int64_t last_rec_us = 0;
     bool did_initial_rec = false;
+    bool real_match_found = false;
+    int fast_retries_done = 0;
 
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(50));
@@ -393,8 +401,9 @@ static void shazam_task(void*) {
             if (sig) {
                 signal_started_us = now_us;
                 did_initial_rec = false;
+                real_match_found = false;
+                fast_retries_done = 0;
             } else {
-                // Keep track info visible briefly or clear? Clear art/source after idle
                 xSemaphoreTake(st.lock, portMAX_DELAY);
                 st.track.title.clear();
                 st.track.artist.clear();
@@ -410,23 +419,36 @@ static void shazam_task(void*) {
 
         // Manual "Recognize Now" request
         if (s_trigger_now.exchange(false)) {
-            run_recognition(cfg);
+            if (run_recognition(cfg, true)) {
+                real_match_found = true;
+            }
             last_rec_us = esp_timer_get_time();
             did_initial_rec = true;
             continue;
         }
 
-        // Auto recognition: 9 seconds after needle drops, then every recognize_interval_s
-        // Use 1s smoothed RMS so silent lead-out grooves & needle pops never trigger bogus Shazam calls!
+        // Phone-style progressive auto recognition:
+        //   1. First check 10s after needle drops (gives Unraid time to fill its buffer)
+        //   2. If no real match yet, do up to 2 fast retries every 12s (t+22s, t+34s) to catch slow intros!
+        //   3. Otherwise check on your normal recognize_interval_s (e.g. 40-60s).
         const bool audio_loud_now = st.rms_avg_dbfs.load(std::memory_order_relaxed) >= (cfg.threshold_dbfs - 1.0f);
         if (cfg.auto_recognize && !cfg.shazam_url.empty() && sig && audio_loud_now) {
-            if (!did_initial_rec && (now_us - signal_started_us) >= 9'000'000LL) {
-                run_recognition(cfg);
+            if (!did_initial_rec && (now_us - signal_started_us) >= 10'000'000LL) {
+                real_match_found = run_recognition(cfg, false);
                 last_rec_us = esp_timer_get_time();
                 did_initial_rec = true;
+            } else if (did_initial_rec && !real_match_found && fast_retries_done < 2 &&
+                       (now_us - last_rec_us) >= 12'000'000LL) {
+                fast_retries_done++;
+                if (run_recognition(cfg, false)) {
+                    real_match_found = true;
+                }
+                last_rec_us = esp_timer_get_time();
             } else if (did_initial_rec &&
                        (now_us - last_rec_us) >= static_cast<int64_t>(cfg.recognize_interval_s) * 1'000'000LL) {
-                run_recognition(cfg);
+                if (run_recognition(cfg, false)) {
+                    real_match_found = true;
+                }
                 last_rec_us = esp_timer_get_time();
             }
         }
