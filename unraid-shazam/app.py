@@ -19,10 +19,13 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 import contextlib
 import html
 import io
 import logging
+import multiprocessing
 import os
 import re
 from typing import Any
@@ -31,7 +34,6 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from PIL import Image
-from shazamio import Shazam
 import uvicorn
 
 logging.basicConfig(
@@ -64,7 +66,6 @@ class Settings:
 settings = Settings()
 app = FastAPI(title=f"{settings.name} Vinyl Helper & MP3 Cast Relay")
 
-shazam_client = Shazam()
 now_playing: dict[str, Any] = {
     "title": "",
     "artist": "",
@@ -76,6 +77,17 @@ now_playing: dict[str, Any] = {
 cached_art_jpeg: bytes = b""
 cached_art_hq_jpeg: bytes = b""
 recognize_lock = asyncio.Lock()
+_shazam_pool: ProcessPoolExecutor | None = None
+_worker_shazam: Any = None
+
+
+def _get_shazam_pool() -> ProcessPoolExecutor:
+    """Lazy-created isolated worker process so Shazam FFT + PIL never block the MP3 event loop or GIL."""
+    global _shazam_pool
+    if _shazam_pool is None:
+        ctx = multiprocessing.get_context("spawn")
+        _shazam_pool = ProcessPoolExecutor(max_workers=1, mp_context=ctx)
+    return _shazam_pool
 
 
 # =============================================================================
@@ -90,7 +102,7 @@ class Mp3RelayHub:
 
     def __init__(self) -> None:
         self._clients: set[asyncio.Queue[bytes]] = set()
-        self._history: deque[bytes] = deque(maxlen=40)  # ~2.5s rolling MP3 history
+        self._history: deque[bytes] = deque(maxlen=96)  # ~6.9s rolling MP3 history (for instant pre-roll & live Shazam)
         self._proc: asyncio.subprocess.Process | None = None
         self._pump_task: asyncio.Task[None] | None = None
         self._stop_timer: asyncio.Task[None] | None = None
@@ -99,6 +111,17 @@ class Mp3RelayHub:
     @property
     def listener_count(self) -> int:
         return len(self._clients)
+
+    def snapshot_mp3(self, seconds: float = 5.0) -> bytes:
+        """Grab recent MP3 frames directly from RAM so Shazam needs zero ESP32 Wi-Fi upload."""
+        if not self._clients or not self._history:
+            return b""
+        # Each chunk is 3 * 768 B = 2304 B = 72 ms @ 256 kbps / 48 kHz
+        needed = max(40, int(seconds / 0.072))
+        if len(self._history) < min(needed, 50):
+            return b""
+        chunks = list(self._history)[-needed:]
+        return b"".join(chunks)
 
     async def subscribe(self) -> asyncio.Queue[bytes]:
         q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=96)
@@ -165,8 +188,8 @@ class Mp3RelayHub:
             "ffmpeg",
             "-hide_banner",
             "-loglevel", "warning",
-            "-probesize", "32768",
-            "-analyzeduration", "500000",
+            "-probesize", "4096",
+            "-analyzeduration", "0",
             "-fflags", "+nobuffer",
             "-flags", "low_delay",
             "-reconnect", "1",
@@ -257,7 +280,7 @@ def parse_shazam(result: dict[str, Any] | None) -> dict[str, str] | None:
     }
 
 
-async def fetch_art_variants(url: str) -> tuple[bytes, bytes]:
+async def fetch_art_variants(url: str, art_size: int = 160) -> tuple[bytes, bytes]:
     """Download cover art and generate both 160x160 (ESP32) and 600x600 (Nest Hub/Kiosk) baseline JPEGs."""
     if not url:
         return b"", b""
@@ -269,7 +292,7 @@ async def fetch_art_variants(url: str) -> tuple[bytes, bytes]:
             raw = resp.content
         src = Image.open(io.BytesIO(raw)).convert("RGB")
 
-        img_small = src.resize((settings.art_size, settings.art_size), Image.Resampling.LANCZOS)
+        img_small = src.resize((art_size, art_size), Image.Resampling.LANCZOS)
         out_small = io.BytesIO()
         img_small.save(out_small, format="JPEG", quality=82, progressive=False, optimize=True)
 
@@ -281,6 +304,33 @@ async def fetch_art_variants(url: str) -> tuple[bytes, bytes]:
     except Exception as exc:
         log.warning("Failed to fetch/resize cover art (%s): %s", target_url, exc)
         return b"", b""
+
+
+async def _recognize_worker_async(audio_bytes: bytes, art_size: int, prev_art_url: str) -> dict[str, Any]:
+    global _worker_shazam
+    if _worker_shazam is None:
+        from shazamio import Shazam
+        _worker_shazam = Shazam()
+    recognize = getattr(_worker_shazam, "recognize", None) or _worker_shazam.recognize_song
+    result = await asyncio.wait_for(recognize(audio_bytes), timeout=25)
+    match = parse_shazam(result)
+    if not match:
+        return {"ok": False, "error": "No matching song found"}
+    small_jpg = b""
+    hq_jpg = b""
+    if match["art_url"] and match["art_url"] != prev_art_url:
+        small_jpg, hq_jpg = await fetch_art_variants(match["art_url"], art_size=art_size)
+    return {
+        "ok": True,
+        "match": match,
+        "small_jpg": small_jpg,
+        "hq_jpg": hq_jpg,
+    }
+
+
+def _recognize_worker_sync(audio_bytes: bytes, art_size: int, prev_art_url: str) -> dict[str, Any]:
+    """Runs in a dedicated OS worker process so Shazam FFT & PIL never pause the MP3 Cast relay."""
+    return asyncio.run(_recognize_worker_async(audio_bytes, art_size, prev_art_url))
 
 
 async def publish_to_ha() -> None:
@@ -393,28 +443,39 @@ async def stream_mp3(request: Request) -> StreamingResponse:
     )
 
 
-@app.post("/api/recognize-clip")
-async def recognize_clip(request: Request) -> JSONResponse:
-    global cached_art_jpeg, cached_art_hq_jpeg
-    wav_bytes = await request.body()
-    if len(wav_bytes) < 32000:
-        return JSONResponse({"ok": False, "error": "Clip too short"}, status_code=400)
-
+async def _run_shazam_bytes(audio_bytes: bytes) -> JSONResponse:
+    global cached_art_jpeg, cached_art_hq_jpeg, _shazam_pool
     async with recognize_lock:
         try:
-            recognize = getattr(shazam_client, "recognize", None) or shazam_client.recognize_song
-            result = await asyncio.wait_for(recognize(wav_bytes), timeout=25)
-            match = parse_shazam(result)
-            if not match:
-                return JSONResponse({"ok": False, "error": "No matching song found"})
+            loop = asyncio.get_running_loop()
+            try:
+                res = await loop.run_in_executor(
+                    _get_shazam_pool(),
+                    _recognize_worker_sync,
+                    audio_bytes,
+                    settings.art_size,
+                    now_playing["art_url"],
+                )
+            except BrokenProcessPool:
+                _shazam_pool = None
+                res = await loop.run_in_executor(
+                    _get_shazam_pool(),
+                    _recognize_worker_sync,
+                    audio_bytes,
+                    settings.art_size,
+                    now_playing["art_url"],
+                )
 
-            art_changed = match["art_url"] != now_playing["art_url"]
-            if art_changed and match["art_url"]:
-                small_jpg, hq_jpg = await fetch_art_variants(match["art_url"])
-                if small_jpg:
-                    cached_art_jpeg = small_jpg
-                    cached_art_hq_jpeg = hq_jpg or small_jpg
-                    now_playing["art_version"] += 1
+            if not res.get("ok"):
+                return JSONResponse({"ok": False, "error": res.get("error", "No matching song found")})
+
+            match = res["match"]
+            small_jpg: bytes = res.get("small_jpg", b"")
+            hq_jpg: bytes = res.get("hq_jpg", b"")
+            if small_jpg:
+                cached_art_jpeg = small_jpg
+                cached_art_hq_jpeg = hq_jpg or small_jpg
+                now_playing["art_version"] += 1
 
             now_playing.update({**match, "source": "Shazam"})
             log.info("Recognized: %s - %s (%s)", match["artist"], match["title"], match["album"])
@@ -429,11 +490,33 @@ async def recognize_clip(request: Request) -> JSONResponse:
                     "album": now_playing["album"],
                     "art_path": art_path,
                     "art_version": now_playing["art_version"],
-                }
+                },
+                headers=cors_headers(),
             )
         except Exception as exc:
             log.exception("Shazam recognition failed")
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=502, headers=cors_headers())
+
+
+@app.post("/api/recognize-clip")
+async def recognize_clip(request: Request) -> JSONResponse:
+    wav_bytes = await request.body()
+    if len(wav_bytes) < 32000:
+        # Allow 0-byte trigger to fingerprint directly from the live MP3 relay buffer!
+        live = mp3_hub.snapshot_mp3(5.0)
+        if len(live) >= 32000:
+            return await _run_shazam_bytes(live)
+        return JSONResponse({"ok": False, "error": "Clip too short"}, status_code=400, headers=cors_headers())
+    return await _run_shazam_bytes(wav_bytes)
+
+
+@app.post("/api/recognize-live")
+async def recognize_live() -> JSONResponse:
+    """Fingerprint directly from Unraid's already-buffered MP3 relay (zero ESP32 Wi-Fi upload!)."""
+    live = mp3_hub.snapshot_mp3(5.0)
+    if len(live) < 32000:
+        return JSONResponse({"ok": False, "error": "Live stream buffer not ready yet"}, status_code=409, headers=cors_headers())
+    return await _run_shazam_bytes(live)
 
 
 @app.get("/api/art/current.jpg")
