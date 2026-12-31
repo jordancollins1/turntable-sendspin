@@ -35,6 +35,7 @@ struct AppRuntimeState {
     uint32_t sample_rate = 48000;
     uint8_t channels = 2;
     std::atomic<float> rms_dbfs{-96.0f};
+    std::atomic<float> rms_avg_dbfs{-96.0f};
     std::atomic<float> peak_dbfs{-96.0f};
     std::atomic<bool> signal_present{false};
     std::atomic<uint32_t> usb_frames_rx{0};

@@ -309,6 +309,8 @@ static void usb_capture_task(void*) {
     }
 
     uint64_t contrary_frames = 0;
+    uint64_t loud_streak_frames = 0;
+    float smooth_rms_db = -96.0f;
     uint32_t cfg_reload_counter = 0;
     uint32_t last_hprt_masked = 0xFFFFFFFF;
     uint32_t hprt_poll_div = 0;
@@ -317,6 +319,8 @@ static void usb_capture_task(void*) {
     while (true) {
         if (!s_rx_ready) {
             contrary_frames = 0;
+            loud_streak_frames = 0;
+            smooth_rms_db = -96.0f;
             if (++hprt_poll_div >= 20) { // Check every ~1 s while waiting for preamp
                 hprt_poll_div = 0;
                 uint32_t cur = REG_READ(USB_DWC_HPRT_ADDR) & 0x00061DF5U;
@@ -377,29 +381,51 @@ static void usb_capture_task(void*) {
 
         st.rms_dbfs.store(rms_db, std::memory_order_relaxed);
         st.peak_dbfs.store(peak_db, std::memory_order_relaxed);
+        smooth_rms_db = (smooth_rms_db < -90.0f) ? rms_db : (smooth_rms_db * 0.96f + rms_db * 0.04f);
+        st.rms_avg_dbfs.store(smooth_rms_db, std::memory_order_relaxed);
         st.usb_frames_rx.fetch_add(static_cast<uint32_t>(frame_count), std::memory_order_relaxed);
 
-        // 3. Hysteresis line-sense (uses 3 dB lower drop threshold to prevent chattering on quiet passages)
+        // 3. Pop- & run-out-groove-proof line-sense hysteresis
+        //    - ABSENT -> PRESENT: requires sustained audio >= threshold_dbfs for present_hold_ms
+        //    - PRESENT -> ABSENT: drops below (threshold_dbfs - 2 dB); brief <300ms clicks/pops
+        //      or run-out groove ticks (1.8s @ 33 RPM) NEVER reset the silence countdown!
         const bool currently_present = st.signal_present.load(std::memory_order_relaxed);
-        const float active_thresh = currently_present ? (cfg.threshold_dbfs - 3.0f) : cfg.threshold_dbfs;
+        const float active_thresh = currently_present ? (cfg.threshold_dbfs - 2.0f) : cfg.threshold_dbfs;
         const bool loud = rms_db >= active_thresh;
 
-        if (loud == currently_present) {
-            contrary_frames = 0;
-        } else {
-            contrary_frames += frame_count;
-            const uint64_t hold_frames = static_cast<uint64_t>(st.sample_rate) *
-                                         (currently_present ? cfg.absent_hold_ms : cfg.present_hold_ms) / 1000ULL;
-            if (contrary_frames >= hold_frames) {
-                st.signal_present.store(loud, std::memory_order_relaxed);
-                if (loud) {
-                    // Remember exact needle-drop ring offset (plus 200ms attack margin) so Cast starts at note #1!
-                    mp3_stream_mark_signal_onset(cfg.present_hold_ms + 200);
-                } else {
-                    mp3_stream_clear_signal_onset();
-                }
+        if (!currently_present) {
+            loud_streak_frames = 0;
+            if (!loud) {
                 contrary_frames = 0;
-                ESP_LOGI(TAG, "Line sense -> %s (RMS %.1f dBFS)", loud ? "PRESENT" : "ABSENT", rms_db);
+            } else {
+                contrary_frames += frame_count;
+                const uint64_t hold_frames = static_cast<uint64_t>(st.sample_rate) * cfg.present_hold_ms / 1000ULL;
+                if (contrary_frames >= hold_frames) {
+                    st.signal_present.store(true, std::memory_order_relaxed);
+                    // Remember needle-drop ring offset (+400ms attack margin) so Cast starts at note #1!
+                    mp3_stream_mark_signal_onset(cfg.present_hold_ms + 400);
+                    contrary_frames = 0;
+                    ESP_LOGI(TAG, "Line sense -> PRESENT (RMS %.1f dBFS)", rms_db);
+                }
+            }
+        } else {
+            if (!loud) {
+                loud_streak_frames = 0;
+                contrary_frames += frame_count;
+                const uint64_t hold_frames = static_cast<uint64_t>(st.sample_rate) * cfg.absent_hold_ms / 1000ULL;
+                if (contrary_frames >= hold_frames) {
+                    st.signal_present.store(false, std::memory_order_relaxed);
+                    mp3_stream_clear_signal_onset();
+                    contrary_frames = 0;
+                    ESP_LOGI(TAG, "Line sense -> ABSENT (RMS %.1f dBFS, avg %.1f dBFS)", rms_db, smooth_rms_db);
+                }
+            } else {
+                // Only reset the silence timer after >=300 ms of continuous music (ignores pops & run-out groove ticks!)
+                loud_streak_frames += frame_count;
+                const uint64_t music_confirm_frames = static_cast<uint64_t>(st.sample_rate) * 300ULL / 1000ULL;
+                if (loud_streak_frames >= music_confirm_frames) {
+                    contrary_frames = 0;
+                }
             }
         }
 

@@ -103,6 +103,7 @@ class Mp3RelayHub:
     def __init__(self) -> None:
         self._clients: set[asyncio.Queue[bytes]] = set()
         self._history: deque[bytes] = deque(maxlen=96)  # ~6.9s rolling MP3 history (for instant pre-roll & live Shazam)
+        self._running: bool = False
         self._proc: asyncio.subprocess.Process | None = None
         self._pump_task: asyncio.Task[None] | None = None
         self._stop_timer: asyncio.Task[None] | None = None
@@ -114,7 +115,7 @@ class Mp3RelayHub:
 
     def snapshot_mp3(self, seconds: float = 5.0) -> bytes:
         """Grab recent MP3 frames directly from RAM so Shazam needs zero ESP32 Wi-Fi upload."""
-        if not self._clients or not self._history:
+        if not self._running or not self._history:
             return b""
         # Each chunk is 3 * 768 B = 2304 B = 72 ms @ 256 kbps / 48 kHz
         needed = max(40, int(seconds / 0.072))
@@ -135,6 +136,7 @@ class Mp3RelayHub:
                 with contextlib.suppress(asyncio.QueueFull):
                     q.put_nowait(chunk)
             self._clients.add(q)
+            self._running = True
             if self._pump_task is None or self._pump_task.done():
                 self._pump_task = asyncio.create_task(self._run_ffmpeg())
             log.info("MP3 relay listener connected (active=%d)", len(self._clients))
@@ -155,6 +157,7 @@ class Mp3RelayHub:
         async with self._lock:
             if self._clients:
                 return
+            self._running = False
             await self._kill_ffmpeg()
             self._history.clear()
 
@@ -206,7 +209,7 @@ class Mp3RelayHub:
             "-f", "mp3",
             "pipe:1",
         ]
-        while self._clients:
+        while self._running:
             log.info("Starting ffmpeg MP3 relay: %s -> %s CBR MP3", settings.esp32_stream_url, settings.mp3_bitrate)
             stderr_task: asyncio.Task[None] | None = None
             try:
@@ -222,7 +225,7 @@ class Mp3RelayHub:
                 # Read exact multiples of 768 B (3 frames = 2304 B = 72 ms) so pre-roll starts on MP3 sync!
                 chunk_size = self.FRAME_BYTES * 3
                 buf = bytearray()
-                while self._clients:
+                while self._running:
                     data = await proc.stdout.read(chunk_size)
                     if not data:
                         break
@@ -248,7 +251,7 @@ class Mp3RelayHub:
                     with contextlib.suppress(asyncio.CancelledError):
                         await stderr_task
 
-            if self._clients:
+            if self._running:
                 await asyncio.sleep(1.0)
 
 

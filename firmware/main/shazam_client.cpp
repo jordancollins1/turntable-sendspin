@@ -417,8 +417,8 @@ static void shazam_task(void*) {
         }
 
         // Auto recognition: 9 seconds after needle drops, then every recognize_interval_s
-        // Skip silent lead-out grooves (below threshold) so Shazam never matches phono hum!
-        const bool audio_loud_now = st.rms_dbfs.load(std::memory_order_relaxed) >= (cfg.threshold_dbfs - 1.0f);
+        // Use 1s smoothed RMS so silent lead-out grooves & needle pops never trigger bogus Shazam calls!
+        const bool audio_loud_now = st.rms_avg_dbfs.load(std::memory_order_relaxed) >= (cfg.threshold_dbfs - 1.0f);
         if (cfg.auto_recognize && !cfg.shazam_url.empty() && sig && audio_loud_now) {
             if (!did_initial_rec && (now_us - signal_started_us) >= 9'000'000LL) {
                 run_recognition(cfg);
