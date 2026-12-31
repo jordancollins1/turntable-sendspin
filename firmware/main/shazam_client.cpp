@@ -428,17 +428,17 @@ static void shazam_task(void*) {
         }
 
         // Phone-style progressive auto recognition:
-        //   1. First check 10s after needle drops (gives Unraid time to fill its buffer)
-        //   2. If no real match yet, do up to 2 fast retries every 12s (t+22s, t+34s) to catch slow intros!
-        //   3. Otherwise check on your normal recognize_interval_s (e.g. 40-60s).
+        //   1. First check 18s after needle drops (past lead-in groove & quiet intro -> full 12s of pure music!)
+        //   2. If still unmatched / showing mystery placeholder, fast-retry at t+32s and t+46s
+        //   3. Ongoing checks on your normal recognize_interval_s (e.g. 40-60s).
         const bool audio_loud_now = st.rms_avg_dbfs.load(std::memory_order_relaxed) >= (cfg.threshold_dbfs - 1.0f);
         if (cfg.auto_recognize && !cfg.shazam_url.empty() && sig && audio_loud_now) {
-            if (!did_initial_rec && (now_us - signal_started_us) >= 10'000'000LL) {
+            if (!did_initial_rec && (now_us - signal_started_us) >= 18'000'000LL) {
                 real_match_found = run_recognition(cfg, false);
                 last_rec_us = esp_timer_get_time();
                 did_initial_rec = true;
             } else if (did_initial_rec && !real_match_found && fast_retries_done < 2 &&
-                       (now_us - last_rec_us) >= 12'000'000LL) {
+                       (now_us - last_rec_us) >= 14'000'000LL) {
                 fast_retries_done++;
                 if (run_recognition(cfg, false)) {
                     real_match_found = true;
