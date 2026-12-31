@@ -279,11 +279,16 @@ class Mp3RelayHub:
             if self._stop_timer and not self._stop_timer.done():
                 self._stop_timer.cancel()
                 self._stop_timer = None
-            # Seed with frame-aligned recent pre-roll so Google Cast starts cleanly
+            # Seed with frame-aligned recent pre-roll starting on a clean MP3 sync word (0xFF 0xFB)
             hist = list(self._history)[-self.PREROLL_CHUNKS :]
-            for chunk in hist:
-                with contextlib.suppress(asyncio.QueueFull):
-                    q.put_nowait(chunk)
+            if hist:
+                joined = b"".join(hist)
+                sync = joined.find(b"\xff\xfb")
+                if sync > 0:
+                    joined = joined[sync:]
+                for i in range(0, len(joined), 2304):
+                    with contextlib.suppress(asyncio.QueueFull):
+                        q.put_nowait(joined[i : i + 2304])
             self._clients.add(q)
             self._running = True
             if self._pump_task is None or self._pump_task.done():
@@ -344,6 +349,7 @@ class Mp3RelayHub:
             "-analyzeduration", "0",
             "-fflags", "+nobuffer",
             "-flags", "low_delay",
+            "-rw_timeout", "5000000",
             "-reconnect", "1",
             "-reconnect_streamed", "1",
             "-reconnect_delay_max", "2",
@@ -351,7 +357,6 @@ class Mp3RelayHub:
             "-vn",
             "-c:a", "libmp3lame",
             "-b:a", settings.mp3_bitrate,
-            "-reservoir", "0",
             "-ar", "48000",
             "-ac", "2",
             "-write_xing", "0",
@@ -372,11 +377,16 @@ class Mp3RelayHub:
                 assert proc.stdout is not None
                 if proc.stderr is not None:
                     stderr_task = asyncio.create_task(self._drain_stderr(proc.stderr))
-                # Read exact multiples of 768 B (3 frames = 2304 B = 72 ms) so pre-roll starts on MP3 sync!
+                # Read exact multiples of 768 B (3 frames = 2304 B = 72 ms) with a 5s stall watchdog
+                # so an ESP32 reboot / half-open TCP socket NEVER leaves Cast stuck at 0.0s buffering!
                 chunk_size = self.FRAME_BYTES * 3
                 buf = bytearray()
                 while self._running:
-                    data = await proc.stdout.read(chunk_size)
+                    try:
+                        data = await asyncio.wait_for(proc.stdout.read(chunk_size), timeout=5.0)
+                    except asyncio.TimeoutError:
+                        log.warning("ffmpeg MP3 relay stalled >5s (ESP32 reboot/socket drop?); restarting ffmpeg")
+                        break
                     if not data:
                         break
                     buf.extend(data)
