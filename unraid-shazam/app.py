@@ -361,12 +361,15 @@ class Mp3RelayHub:
             "-ac", "2",
             "-write_xing", "0",
             "-id3v2_version", "0",
+            "-flush_packets", "1",
             "-f", "mp3",
             "pipe:1",
         ]
         while self._running:
             log.info("Starting ffmpeg MP3 relay: %s -> %s CBR MP3", settings.esp32_stream_url, settings.mp3_bitrate)
             stderr_task: asyncio.Task[None] | None = None
+            t_start = time.monotonic()
+            first_logged = False
             try:
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
@@ -393,6 +396,9 @@ class Mp3RelayHub:
                     while len(buf) >= chunk_size:
                         out = bytes(buf[:chunk_size])
                         del buf[:chunk_size]
+                        if not first_logged:
+                            first_logged = True
+                            log.info("MP3 relay first audio chunk ready in %.2fs", time.monotonic() - t_start)
                         self._history.append(out)
                         for q in list(self._clients):
                             if q.full():
