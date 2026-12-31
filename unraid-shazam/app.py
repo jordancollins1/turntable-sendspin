@@ -31,6 +31,7 @@ import logging
 import multiprocessing
 import os
 import re
+import struct
 import subprocess
 import time
 from typing import Any
@@ -321,8 +322,33 @@ async def fetch_art_variants(url: str, art_size: int = 160) -> tuple[bytes, byte
         return b"", b""
 
 
-def _clean_audio_to_wav(audio_bytes: bytes) -> bytes:
-    """Transcode live MP3/WAV into clean 16 kHz mono WAV with 65 Hz high-pass (strips vinyl rumble/60 Hz hum)."""
+def _wrap_pcm16_wav(pcm: bytes, sample_rate: int = 16000) -> bytes:
+    """Wrap raw 16-bit mono PCM in a pristine 44-byte RIFF/WAVE header with exact sizes."""
+    # Ensure whole 16-bit samples
+    if len(pcm) & 1:
+        pcm = pcm[:-1]
+    data_sz = len(pcm)
+    hdr = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + data_sz,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        1,
+        sample_rate,
+        sample_rate * 2,
+        2,
+        16,
+        b"data",
+        data_sz,
+    )
+    return hdr + pcm
+
+
+def _decode_to_clean_pcm16(audio_bytes: bytes) -> bytes:
+    """Transcode live MP3/WAV into raw 16 kHz / 16-bit mono PCM with 65 Hz high-pass (strips vinyl rumble)."""
     is_wav = audio_bytes[:4] == b"RIFF"
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
     if not is_wav:
@@ -332,33 +358,18 @@ def _clean_audio_to_wav(audio_bytes: bytes) -> bytes:
         "-af", "highpass=f=65",
         "-ac", "1",
         "-ar", "16000",
-        "-f", "wav",
+        "-f", "s16le",
         "pipe:1",
     ]
     try:
         proc = subprocess.run(cmd, input=audio_bytes, capture_output=True, timeout=6, check=False)
-        if proc.returncode == 0 and len(proc.stdout) > 16000:
+        if proc.returncode == 0 and len(proc.stdout) >= 16000:
             return proc.stdout
-    except Exception:
-        pass
-    return audio_bytes
-
-
-def _slice_wav_tail(wav_bytes: bytes, tail_seconds: float = 5.5) -> bytes:
-    """Extract the last `tail_seconds` of a 16 kHz / 16-bit mono WAV for a shifted-offset Shazam retry."""
-    if wav_bytes[:4] != b"RIFF" or len(wav_bytes) < 44:
-        return b""
-    pcm = wav_bytes[44:]
-    want_bytes = int(tail_seconds * 16000 * 2)
-    if len(pcm) <= want_bytes + 16000:  # Only worth retrying if at least 0.5s shifted
-        return b""
-    sub = pcm[-want_bytes:]
-    hdr = bytearray(wav_bytes[:44])
-    data_sz = len(sub)
-    riff_sz = 36 + data_sz
-    hdr[4:8] = riff_sz.to_bytes(4, "little")
-    hdr[40:44] = data_sz.to_bytes(4, "little")
-    return bytes(hdr) + sub
+        if proc.stderr:
+            log.warning("ffmpeg clean decode stderr: %s", proc.stderr.decode("utf-8", errors="replace").strip()[:300])
+    except Exception as exc:
+        log.warning("ffmpeg clean decode error: %s", exc)
+    return b""
 
 
 async def _lookup_itunes_art(artist: str, title: str) -> str:
@@ -440,8 +451,10 @@ async def _recognize_worker_async(
         _worker_shazam = Shazam()
     recognize = getattr(_worker_shazam, "recognize", None) or _worker_shazam.recognize_song
 
-    # Clean 65 Hz high-pass 16 kHz mono WAV strips turntable rumble & ensures deterministic decoding
-    clean_wav = _clean_audio_to_wav(audio_bytes)
+    # Decode to clean 65 Hz high-pass 16 kHz mono PCM and build a pristine 44-byte WAV header
+    # (avoids ffmpeg pipe:1 0xFFFFFFFF / LIST-INFO chunks that confuse symphonia!)
+    pcm = _decode_to_clean_pcm16(audio_bytes)
+    clean_wav = _wrap_pcm16_wav(pcm, 16000) if pcm else audio_bytes
     source = "Shazam"
     match: dict[str, str] | None = None
 
@@ -453,14 +466,13 @@ async def _recognize_worker_async(
         log.warning("Shazam pass 1 error: %s", exc)
 
     # Pass 2: Shifted-offset tail window (~5.5s) in case the opening seconds were quiet intro/crackle
-    if not match:
-        tail_wav = _slice_wav_tail(clean_wav, tail_seconds=5.5)
-        if tail_wav:
-            try:
-                result = await asyncio.wait_for(recognize(tail_wav), timeout=15)
-                match = parse_shazam(result)
-            except Exception as exc:
-                log.warning("Shazam pass 2 error: %s", exc)
+    if not match and len(pcm) > int(6.5 * 32000):
+        tail_wav = _wrap_pcm16_wav(pcm[-int(5.5 * 32000) :], 16000)
+        try:
+            result = await asyncio.wait_for(recognize(tail_wav), timeout=15)
+            match = parse_shazam(result)
+        except Exception as exc:
+            log.warning("Shazam pass 2 error: %s", exc)
 
     # Pass 3: Optional ACRCloud fallback (configured via ACRCLOUD_HOST/ACCESS_KEY/ACCESS_SECRET)
     if not match and acr_cfg.get("host"):
