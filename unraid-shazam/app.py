@@ -66,7 +66,7 @@ class Settings:
 
     # Optional Custom Cast Receiver launcher (used once user registers Cast App ID)
     cast_app_id = os.getenv("CAST_APP_ID", "").strip()
-    cast_group_name = os.getenv("CAST_GROUP_NAME", "All Speakers").strip()
+    cast_group_name = (os.getenv("CAST_GROUP_NAME") or os.getenv("CAST_DEVICE") or "All Speakers").strip()
     cast_public_url = os.getenv("CAST_PUBLIC_URL", "").rstrip("/")
 
     # Optional ACRCloud automatic fallback (free developer tier; great for vinyl pitch drift & deep cuts)
@@ -820,6 +820,12 @@ async def health() -> JSONResponse:
             "acrcloud_enabled": bool(
                 settings.acrcloud_host and settings.acrcloud_access_key and settings.acrcloud_access_secret
             ),
+            "cast": {
+                "configured": bool(settings.cast_app_id and settings.cast_public_url),
+                "app_id": settings.cast_app_id,
+                "group_name": settings.cast_group_name,
+                "public_url": settings.cast_public_url,
+            },
         },
         headers=cors_headers({"Cache-Control": "no-store"}),
     )
@@ -1076,51 +1082,95 @@ async def clear_metadata() -> JSONResponse:
 # Optional Custom Cast Launcher (/api/cast/start & /api/cast/stop via pychromecast)
 # =============================================================================
 def _cast_launch_sync(action: str, group_name: str) -> dict[str, Any]:
-    import time
     import pychromecast
+    from pychromecast.controllers.media import BaseMediaPlayer
 
-    chromecasts, browser = pychromecast.get_listed_chromecasts(friendly_names=[group_name], discovery_timeout=8)
+    if action == "start" and (not settings.cast_app_id or not settings.cast_public_url):
+        return {
+            "ok": False,
+            "status_code": 400,
+            "error": "Set CAST_APP_ID and CAST_PUBLIC_URL env vars in the Unraid container first",
+        }
+
+    browser = None
+    cast = None
     try:
+        log.info("Cast %s: discovering '%s'...", action, group_name)
+        chromecasts, browser = pychromecast.get_listed_chromecasts(
+            friendly_names=[group_name],
+            discovery_timeout=8,
+        )
         if not chromecasts:
-            return {"ok": False, "error": f"Cast group '{group_name}' not found (ensure container uses host networking)"}
+            log.warning("Cast %s: group '%s' not found via mDNS", action, group_name)
+            return {
+                "ok": False,
+                "status_code": 500,
+                "error": f"Cast group '{group_name}' not found (ensure Unraid container uses Network Type: Host)",
+            }
         cast = chromecasts[0]
         cast.wait(timeout=8)
         if action == "stop":
             cast.quit_app()
+            log.info("Cast stop: quit app on '%s'", group_name)
             return {"ok": True, "action": "stop", "group": group_name}
 
-        if not settings.cast_app_id or not settings.cast_public_url:
-            return {"ok": False, "error": "Set CAST_APP_ID and CAST_PUBLIC_URL env vars first"}
+        custom_mc = BaseMediaPlayer(
+            supporting_app_id=settings.cast_app_id,
+            app_must_match=True,
+        )
+        cast.register_handler(custom_mc)
 
-        cast.start_app(settings.cast_app_id)
-        deadline = time.monotonic() + 6.0
-        while cast.app_id != settings.cast_app_id and time.monotonic() < deadline:
-            time.sleep(0.2)
-        mc = cast.media_controller
-        mc.play_media(
-            f"{settings.cast_public_url}/stream.mp3",
+        if cast.app_id != settings.cast_app_id:
+            log.info("Cast start: launching app %s on '%s'", settings.cast_app_id, group_name)
+            cast.start_app(settings.cast_app_id)
+            deadline = time.monotonic() + 8.0
+            while cast.app_id != settings.cast_app_id and time.monotonic() < deadline:
+                time.sleep(0.2)
+
+        stream_url = f"{settings.cast_public_url}/stream.mp3"
+        log.info("Cast start: loading %s on '%s' (app=%s)", stream_url, group_name, cast.app_id)
+        custom_mc.play_media(
+            stream_url,
             "audio/mpeg",
             title=now_playing.get("title") or "Vinyl Turntable",
             stream_type="LIVE",
+            autoplay=True,
         )
-        mc.block_until_active(timeout=8)
-        return {"ok": True, "action": "start", "group": group_name, "app_id": settings.cast_app_id}
+        custom_mc.block_until_active(timeout=8)
+        time.sleep(0.25)
+        return {
+            "ok": True,
+            "action": "start",
+            "group": group_name,
+            "app_id": settings.cast_app_id,
+            "stream_url": stream_url,
+        }
+    except Exception as exc:
+        log.exception("Cast %s failed for '%s'", action, group_name)
+        return {"ok": False, "status_code": 500, "error": f"{type(exc).__name__}: {exc}"}
     finally:
-        pychromecast.discovery.stop_discovery(browser)
+        if cast is not None:
+            with contextlib.suppress(Exception):
+                cast.disconnect(timeout=2)
+        if browser is not None:
+            with contextlib.suppress(Exception):
+                browser.stop_discovery()
 
 
 @app.post("/api/cast/start")
 async def api_cast_start(group: str | None = None) -> JSONResponse:
     target = (group or settings.cast_group_name).strip()
     res = await asyncio.to_thread(_cast_launch_sync, "start", target)
-    return JSONResponse(res, status_code=200 if res.get("ok") else 500)
+    code = 200 if res.get("ok") else int(res.pop("status_code", 500))
+    return JSONResponse(res, status_code=code)
 
 
 @app.post("/api/cast/stop")
 async def api_cast_stop(group: str | None = None) -> JSONResponse:
     target = (group or settings.cast_group_name).strip()
     res = await asyncio.to_thread(_cast_launch_sync, "stop", target)
-    return JSONResponse(res, status_code=200 if res.get("ok") else 500)
+    code = 200 if res.get("ok") else int(res.pop("status_code", 500))
+    return JSONResponse(res, status_code=code)
 
 
 # =============================================================================
@@ -1154,7 +1204,7 @@ async def cast_receiver() -> str:
   h1{font-size:48px;line-height:1.12;font-weight:700;margin-bottom:14px;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
   .artist{font-size:30px;color:#e8b655;font-weight:600;margin-bottom:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .album{font-size:22px;color:rgba(246,244,239,.68);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  cast-media-player{display:none}
+  cast-media-player{position:fixed;width:1px;height:1px;opacity:0;pointer-events:none}
 </style>
 </head>
 <body>
@@ -1182,7 +1232,7 @@ const playerManager = context.getPlayerManager();
 
 playerManager.setMessageInterceptor(cast.framework.messages.MessageType.LOAD, req => {
   req.media.streamType = cast.framework.messages.StreamType.LIVE;
-  req.media.duration = -1;
+  delete req.media.duration;
   return req;
 });
 
