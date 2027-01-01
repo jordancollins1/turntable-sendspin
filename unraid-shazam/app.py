@@ -36,6 +36,7 @@ import struct
 import subprocess
 import time
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from fastapi import FastAPI, Request
@@ -62,6 +63,7 @@ class Settings:
 
     # Live MP3 relay pulling lossless 48 kHz WAV from the ESP32-S3 on demand
     esp32_stream_url = os.getenv("ESP32_STREAM_URL", "http://192.168.1.53:8080/stream.wav").strip()
+    esp32_status_url = os.getenv("ESP32_STATUS_URL", "").strip()
     mp3_bitrate = os.getenv("MP3_BITRATE", "256k").strip()
 
     # Optional Custom Cast Receiver launcher (used once user registers Cast App ID)
@@ -1239,7 +1241,7 @@ async def cast_receiver() -> str:
     </div>
   </div>
   <div class="meta">
-    <div class="pill"><span class="dot"></span><span>NOW SPINNING &middot; 256K LIVE</span></div>
+    <div class="pill"><span class="dot" id="pill-dot"></span><span id="pill-text">NOW SPINNING &middot; 256K LIVE</span></div>
     <h1 id="title">Vinyl Turntable</h1>
     <div class="artist" id="artist">Live Analog Input</div>
     <div class="album" id="album"></div>
@@ -1250,7 +1252,28 @@ async def cast_receiver() -> str:
 const context = cast.framework.CastReceiverContext.getInstance();
 const playerManager = context.getPlayerManager();
 
+let lastStreamUrl = window.location.origin + '/stream.mp3';
+let hasLoadedOnce = false;
+let explicitStop = false;
+let reconnecting = false;
+let reconnectTimer = null;
+
+function setPill(text, color) {
+  const el = document.getElementById('pill-text');
+  const dot = document.getElementById('pill-dot');
+  if (el) el.textContent = text;
+  if (dot && color) {
+    dot.style.background = color;
+    dot.style.boxShadow = '0 0 12px ' + color;
+  }
+}
+
 playerManager.setMessageInterceptor(cast.framework.messages.MessageType.LOAD, req => {
+  hasLoadedOnce = true;
+  explicitStop = false;
+  if (req.media && req.media.contentId) {
+    lastStreamUrl = req.media.contentId.split('?')[0];
+  }
   req.media.streamType = cast.framework.messages.StreamType.LIVE;
   delete req.media.duration;
   if (!req.media.metadata) {
@@ -1259,6 +1282,13 @@ playerManager.setMessageInterceptor(cast.framework.messages.MessageType.LOAD, re
     m.artist = 'Live Analog Input';
     req.media.metadata = m;
   }
+  return req;
+});
+
+playerManager.setMessageInterceptor(cast.framework.messages.MessageType.STOP, req => {
+  explicitStop = true;
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  reconnecting = false;
   return req;
 });
 
@@ -1301,13 +1331,75 @@ function broadcastCastMetadata(force) {
   } catch (e) {}
 }
 
+function scheduleReconnect(reason) {
+  if (explicitStop || reconnecting) return;
+  reconnecting = true;
+  setPill('RECONNECTING...', '#e8b655');
+  const attempt = async () => {
+    if (explicitStop) { reconnecting = false; reconnectTimer = null; return; }
+    try {
+      const r = await fetch('/api/status', { cache: 'no-store' });
+      if (!r.ok) throw new Error('status ' + r.status);
+      const d = await r.json();
+      const n = d.now_playing || {};
+      latestNow = n;
+      const mi = new cast.framework.messages.MediaInformation();
+      mi.contentId = lastStreamUrl + '?r=' + Date.now();
+      mi.contentType = 'audio/mpeg';
+      mi.streamType = cast.framework.messages.StreamType.LIVE;
+      const meta = new cast.framework.messages.MusicTrackMediaMetadata();
+      meta.metadataType = cast.framework.messages.MetadataType.MUSIC_TRACK;
+      meta.title = n.title || 'Vinyl Turntable';
+      meta.artist = n.artist || 'Live Analog Input';
+      meta.subtitle = meta.artist;
+      meta.albumName = n.album || '';
+      if (n.has_art && n.art_version) {
+        meta.images = [
+          new cast.framework.messages.Image(window.location.origin + '/api/art/hq.jpg?v=' + n.art_version)
+        ];
+      }
+      mi.metadata = meta;
+      const req = new cast.framework.messages.LoadRequestData();
+      req.media = mi;
+      req.autoplay = true;
+      reconnecting = false;
+      reconnectTimer = null;
+      lastBroadcastKey = '';
+      playerManager.load(req);
+      return;
+    } catch (e) {}
+    reconnectTimer = setTimeout(attempt, 3000);
+  };
+  reconnectTimer = setTimeout(attempt, 2500);
+}
+
 playerManager.addEventListener(cast.framework.events.EventType.PLAYER_LOAD_COMPLETE, () => {
+  reconnecting = false;
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  setPill('NOW SPINNING · 256K LIVE', '#81c995');
   broadcastCastMetadata(true);
+});
+
+playerManager.addEventListener(cast.framework.events.EventType.PLAYING, () => {
+  reconnecting = false;
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  setPill('NOW SPINNING · 256K LIVE', '#81c995');
+  broadcastCastMetadata(false);
+});
+
+playerManager.addEventListener(cast.framework.events.EventType.ERROR, () => {
+  scheduleReconnect('error');
+});
+
+playerManager.addEventListener(cast.framework.events.EventType.MEDIA_FINISHED, ev => {
+  if (ev && ev.endedReason === cast.framework.events.EndedReason.STOPPED) return;
+  scheduleReconnect('finished');
 });
 
 async function pollMeta() {
   try {
     const r = await fetch('/api/status', { cache: 'no-store' });
+    if (!r.ok) return;
     const d = await r.json();
     const n = d.now_playing || {};
     latestNow = n;
@@ -1333,6 +1425,11 @@ async function pollMeta() {
       document.getElementById('bg').style.opacity = '0';
     }
     broadcastCastMetadata(false);
+    // Catch silent drop where player went IDLE after Unraid restarted
+    if (hasLoadedOnce && !explicitStop && !reconnecting &&
+        playerManager.getPlayerState() === cast.framework.messages.PlayerState.IDLE) {
+      scheduleReconnect('idle');
+    }
   } catch (e) {}
 }
 pollMeta();
@@ -1375,6 +1472,62 @@ async function save(){{await fetch('/api/metadata',{{method:'POST',headers:{{'Co
 async function clr(){{await fetch('/api/metadata',{{method:'DELETE'}});refresh()}}
 refresh();setInterval(refresh,4000);
 </script></body></html>"""
+
+
+def _esp32_status_url() -> str:
+    if settings.esp32_status_url:
+        return settings.esp32_status_url
+    parsed = urlparse(settings.esp32_stream_url)
+    if parsed.hostname:
+        return f"http://{parsed.hostname}/api/status"
+    return ""
+
+
+async def _startup_recovery_task() -> None:
+    """After an Unraid restart/outage, auto-resume Cast & Shazam if a record is actively spinning."""
+    status_url = _esp32_status_url()
+    if not status_url:
+        return
+    # Give any still-open /cast receiver 6 seconds to auto-reconnect on its own first
+    await asyncio.sleep(6.0)
+    esp_playing = False
+    for _ in range(3):
+        try:
+            async with httpx.AsyncClient(timeout=4.0) as client:
+                resp = await client.get(status_url)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    esp_playing = bool(data.get("signal_present"))
+                    break
+        except Exception:
+            await asyncio.sleep(4.0)
+    if not esp_playing:
+        return
+
+    if mp3_hub.listener_count == 0 and settings.cast_app_id and settings.cast_public_url:
+        log.info(
+            "Startup recovery: ESP32 is actively playing with 0 Cast listeners -> relaunching '%s'",
+            settings.cast_group_name,
+        )
+        res = await asyncio.to_thread(_cast_launch_sync, "start", settings.cast_group_name)
+        log.info("Startup recovery Cast launch result: %s", res)
+
+    # Once audio is flowing again, repopulate now-playing metadata quickly if empty
+    if not now_playing.get("title"):
+        for _ in range(15):
+            await asyncio.sleep(2.0)
+            if now_playing.get("title"):
+                return
+            live = mp3_hub.snapshot_mp3(settings.recognize_clip_sec)
+            if len(live) >= 160000:  # ~5+ seconds of fresh MP3 buffered
+                log.info("Startup recovery: running automatic Shazam to restore track metadata")
+                await _run_shazam_bytes(live, manual=False, base_url=settings.cast_public_url)
+                return
+
+
+@app.on_event("startup")
+async def _on_startup() -> None:
+    asyncio.create_task(_startup_recovery_task())
 
 
 if __name__ == "__main__":
