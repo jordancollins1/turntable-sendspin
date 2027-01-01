@@ -69,6 +69,7 @@ class Settings:
     # Optional Custom Cast Receiver launcher (used once user registers Cast App ID)
     cast_app_id = os.getenv("CAST_APP_ID", "").strip()
     cast_group_name = (os.getenv("CAST_GROUP_NAME") or os.getenv("CAST_DEVICE") or "All Speakers").strip()
+    cast_tv_name = os.getenv("CAST_TV_NAME", "").strip()
     cast_public_url = os.getenv("CAST_PUBLIC_URL", "").rstrip("/")
 
     # Optional ACRCloud automatic fallback (free developer tier; great for vinyl pitch drift & deep cuts)
@@ -486,10 +487,10 @@ def parse_shazam(result: Any) -> dict[str, str] | None:
 
 
 async def fetch_art_variants(url: str, art_size: int = 160) -> tuple[bytes, bytes]:
-    """Download cover art and generate both 160x160 (ESP32) and 600x600 (Nest Hub/Kiosk) baseline JPEGs."""
+    """Download cover art and generate both 160x160 (ESP32) and 800x800 (TV/Nest Hub/Kiosk) baseline JPEGs."""
     if not url:
         return b"", b""
-    target_url = small_art_url(url, size=600)
+    target_url = small_art_url(url, size=800)
     try:
         async with httpx.AsyncClient(timeout=8, follow_redirects=True) as client:
             resp = await client.get(target_url)
@@ -501,9 +502,9 @@ async def fetch_art_variants(url: str, art_size: int = 160) -> tuple[bytes, byte
         out_small = io.BytesIO()
         img_small.save(out_small, format="JPEG", quality=82, progressive=False, optimize=True)
 
-        img_hq = src.resize((600, 600), Image.Resampling.LANCZOS)
+        img_hq = src.resize((800, 800), Image.Resampling.LANCZOS)
         out_hq = io.BytesIO()
-        img_hq.save(out_hq, format="JPEG", quality=88, progressive=False, optimize=True)
+        img_hq.save(out_hq, format="JPEG", quality=90, progressive=False, optimize=True)
 
         return out_small.getvalue(), out_hq.getvalue()
     except Exception as exc:
@@ -826,6 +827,7 @@ async def health() -> JSONResponse:
                 "configured": bool(settings.cast_app_id and settings.cast_public_url),
                 "app_id": settings.cast_app_id,
                 "group_name": settings.cast_group_name,
+                "tv_name": settings.cast_tv_name,
                 "public_url": settings.cast_public_url,
             },
         },
@@ -1081,9 +1083,19 @@ async def clear_metadata() -> JSONResponse:
 
 
 # =============================================================================
-# Optional Custom Cast Launcher (/api/cast/start & /api/cast/stop via pychromecast)
+# Optional Custom Cast Launcher (/api/cast/start, /stop & silent TV visualizer)
 # =============================================================================
-def _cast_launch_sync(action: str, group_name: str) -> dict[str, Any]:
+BACKDROP_APP_IDS = {"", "E8C28D3C", "00000000"}  # Idle / Google TV Ambient screensaver
+
+
+def _cast_launch_sync(
+    action: str,
+    group_name: str,
+    *,
+    visual_only: bool = False,
+    only_if_idle: bool = False,
+    only_if_our_app: bool = False,
+) -> dict[str, Any]:
     import pychromecast
     from pychromecast.controllers.media import BaseMediaPlayer
 
@@ -1093,28 +1105,58 @@ def _cast_launch_sync(action: str, group_name: str) -> dict[str, Any]:
             "status_code": 400,
             "error": "Set CAST_APP_ID and CAST_PUBLIC_URL env vars in the Unraid container first",
         }
+    if not group_name:
+        return {
+            "ok": False,
+            "status_code": 400,
+            "error": "No Cast device/group name provided (pass ?group=... or set CAST_GROUP_NAME / CAST_TV_NAME)",
+        }
 
     browser = None
     cast = None
     try:
-        log.info("Cast %s: discovering '%s'...", action, group_name)
+        log.info("Cast %s: discovering '%s' (visual_only=%s)...", action, group_name, visual_only)
         chromecasts, browser = pychromecast.get_listed_chromecasts(
             friendly_names=[group_name],
             discovery_timeout=8,
         )
         if not chromecasts:
-            log.warning("Cast %s: group '%s' not found via mDNS", action, group_name)
+            log.warning("Cast %s: target '%s' not found via mDNS", action, group_name)
             return {
                 "ok": False,
                 "status_code": 500,
-                "error": f"Cast group '{group_name}' not found (ensure Unraid container uses Network Type: Host)",
+                "error": f"Cast target '{group_name}' not found (ensure Unraid container uses Network Type: Host)",
             }
         cast = chromecasts[0]
         cast.wait(timeout=8)
+        cur_app = cast.app_id or ""
+
         if action == "stop":
+            if only_if_our_app and cur_app != settings.cast_app_id:
+                log.info("Cast stop: skipping '%s' (running app '%s', not ours)", group_name, cur_app)
+                return {"ok": True, "action": "stop", "group": group_name, "skipped": True, "current_app": cur_app}
             cast.quit_app()
             log.info("Cast stop: quit app on '%s'", group_name)
             return {"ok": True, "action": "stop", "group": group_name}
+
+        if only_if_idle and cur_app not in BACKDROP_APP_IDS and cur_app != settings.cast_app_id:
+            log.info("Cast start: skipping '%s' because another app is active (%s)", group_name, cur_app)
+            return {"ok": True, "action": "start", "group": group_name, "skipped": True, "current_app": cur_app}
+
+        if visual_only:
+            if cur_app != settings.cast_app_id:
+                log.info("Cast TV visualizer: launching app %s silently on '%s'", settings.cast_app_id, group_name)
+                cast.start_app(settings.cast_app_id)
+                deadline = time.monotonic() + 12.0
+                while cast.app_id != settings.cast_app_id and time.monotonic() < deadline:
+                    time.sleep(0.2)
+            return {
+                "ok": True,
+                "action": "start",
+                "visual_only": True,
+                "group": group_name,
+                "app_id": settings.cast_app_id,
+            }
 
         custom_mc = BaseMediaPlayer(
             supporting_app_id=settings.cast_app_id,
@@ -1180,17 +1222,51 @@ def _cast_launch_sync(action: str, group_name: str) -> dict[str, Any]:
 
 
 @app.post("/api/cast/start")
-async def api_cast_start(group: str | None = None) -> JSONResponse:
+async def api_cast_start(
+    group: str | None = None,
+    visual_only: bool = False,
+    only_if_idle: bool = False,
+) -> JSONResponse:
     target = (group or settings.cast_group_name).strip()
-    res = await asyncio.to_thread(_cast_launch_sync, "start", target)
+    res = await asyncio.to_thread(
+        _cast_launch_sync,
+        "start",
+        target,
+        visual_only=visual_only,
+        only_if_idle=only_if_idle,
+    )
     code = 200 if res.get("ok") else int(res.pop("status_code", 500))
     return JSONResponse(res, status_code=code)
 
 
 @app.post("/api/cast/stop")
-async def api_cast_stop(group: str | None = None) -> JSONResponse:
+async def api_cast_stop(group: str | None = None, only_if_our_app: bool = False) -> JSONResponse:
     target = (group or settings.cast_group_name).strip()
-    res = await asyncio.to_thread(_cast_launch_sync, "stop", target)
+    res = await asyncio.to_thread(_cast_launch_sync, "stop", target, only_if_our_app=only_if_our_app)
+    code = 200 if res.get("ok") else int(res.pop("status_code", 500))
+    return JSONResponse(res, status_code=code)
+
+
+@app.post("/api/cast/tv/start")
+async def api_cast_tv_start(group: str | None = None, only_if_idle: bool = False) -> JSONResponse:
+    """Launch silent full-screen spinning-vinyl visualizer on a Google TV / Chromecast."""
+    target = (group or settings.cast_tv_name).strip()
+    res = await asyncio.to_thread(
+        _cast_launch_sync,
+        "start",
+        target,
+        visual_only=True,
+        only_if_idle=only_if_idle,
+    )
+    code = 200 if res.get("ok") else int(res.pop("status_code", 500))
+    return JSONResponse(res, status_code=code)
+
+
+@app.post("/api/cast/tv/stop")
+async def api_cast_tv_stop(group: str | None = None) -> JSONResponse:
+    """Close our vinyl visualizer on the TV (never interrupts Netflix/Plex/other apps)."""
+    target = (group or settings.cast_tv_name).strip()
+    res = await asyncio.to_thread(_cast_launch_sync, "stop", target, only_if_our_app=True)
     code = 200 if res.get("ok") else int(res.pop("status_code", 500))
     return JSONResponse(res, status_code=code)
 
@@ -1209,23 +1285,31 @@ async def cast_receiver() -> str:
 <script src="https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
 <style>
   *{box-sizing:border-box;margin:0;padding:0}
-  html,body{width:100%;height:100%;overflow:hidden;background:#0d0e12;color:#f6f4ef;font-family:system-ui,-apple-system,'Google Sans',Roboto,sans-serif}
-  #bg{position:fixed;inset:-40px;background-size:cover;background-position:center;filter:blur(48px) saturate(1.4) brightness(.38);transform:scale(1.1);transition:background-image .8s ease,opacity .8s ease;opacity:0}
-  .scrim{position:fixed;inset:0;background:radial-gradient(circle at 30% 50%,rgba(14,15,20,.25),rgba(10,11,15,.85))}
-  .stage{position:relative;z-index:2;display:flex;align-items:center;gap:48px;height:100%;padding:48px 56px}
-  .art-wrap{position:relative;width:340px;height:340px;flex-shrink:0}
-  .disc{position:absolute;top:14px;right:-44px;width:312px;height:312px;border-radius:50%;background:radial-gradient(circle,#16171c 0 18%,#e8b655 19% 30%,#111217 31% 100%);box-shadow:0 18px 45px rgba(0,0,0,.65);animation:spin 6s linear infinite}
-  .disc::after{content:'';position:absolute;inset:24px;border-radius:50%;border:1px solid rgba(255,255,255,.07)}
+  html,body{width:100%;height:100%;overflow:hidden;background:#0a0b0f;color:#f6f4ef;font-family:system-ui,-apple-system,'Google Sans',Roboto,sans-serif}
+  #bg{position:fixed;inset:-60px;background-size:cover;background-position:center;filter:blur(64px) saturate(1.5) brightness(.36);transform:scale(1.14);transition:background-image 1.1s ease,opacity 1.1s ease;opacity:0;animation:bgBreath 24s ease-in-out infinite alternate}
+  @keyframes bgBreath{from{transform:scale(1.12) translate3d(-1%,-1%,0)}to{transform:scale(1.18) translate3d(1%,1%,0)}}
+  .scrim{position:fixed;inset:0;background:radial-gradient(circle at 28% 50%,rgba(14,15,20,.18),rgba(8,9,13,.88) 78%)}
+  .stage{position:relative;z-index:2;display:flex;align-items:center;justify-content:center;gap:clamp(36px,6.5vw,96px);height:100%;padding:clamp(32px,5vmin,72px) clamp(40px,6vw,96px);animation:oledShift 90s ease-in-out infinite alternate}
+  @keyframes oledShift{0%{transform:translate3d(-4px,-3px,0)}50%{transform:translate3d(4px,3px,0)}100%{transform:translate3d(-2px,4px,0)}}
+  .art-wrap{position:relative;width:clamp(260px,48vmin,480px);height:clamp(260px,48vmin,480px);flex-shrink:0;margin-right:clamp(36px,6vmin,76px)}
+  .disc{position:absolute;top:4%;right:-26%;width:92%;height:92%;border-radius:50%;
+    background:
+      radial-gradient(circle,#0f1014 0 3.5%,#d9a84e 3.6% 4.5%,#e8b655 4.6% 24%,#1a1b22 24.5% 26%,transparent 26.5%),
+      repeating-radial-gradient(circle,#13141a 0 2px,#1c1d25 2px 4px);
+    box-shadow:0 24px 60px rgba(0,0,0,.78),inset 0 0 0 1px rgba(255,255,255,.08);
+    animation:spin 4.5s linear infinite;transition:right .9s cubic-bezier(.2,.8,.2,1),opacity .6s ease}
+  .disc::before{content:'';position:absolute;inset:0;border-radius:50%;background:conic-gradient(from 25deg,rgba(255,255,255,.16) 0 14deg,transparent 35deg 180deg,rgba(255,255,255,.12) 195deg 210deg,transparent 230deg 360deg)}
+  .disc.paused{animation-play-state:paused;right:-8%;opacity:.65}
   @keyframes spin{from{transform:rotate(0)}to{transform:rotate(360deg)}}
-  .cover{position:relative;z-index:2;width:340px;height:340px;border-radius:22px;background:#1a1c24;box-shadow:0 24px 60px rgba(0,0,0,.7);overflow:hidden;border:1px solid rgba(255,255,255,.12);display:flex;align-items:center;justify-content:center}
+  .cover{position:relative;z-index:2;width:100%;height:100%;border-radius:clamp(16px,2.4vmin,28px);background:#171922;box-shadow:0 28px 72px rgba(0,0,0,.75);overflow:hidden;border:1px solid rgba(255,255,255,.14);display:flex;align-items:center;justify-content:center}
   .cover img{width:100%;height:100%;object-fit:cover;display:none}
-  .cover .fallback{font-size:22px;letter-spacing:.18em;color:#e8b655;text-transform:uppercase;font-weight:700}
-  .meta{flex:1;min-width:0;padding-left:20px}
-  .pill{display:inline-flex;align-items:center;gap:10px;padding:8px 16px;border-radius:999px;background:rgba(255,255,255,.10);border:1px solid rgba(255,255,255,.14);font-size:15px;letter-spacing:.12em;text-transform:uppercase;color:#81c995;font-weight:700;margin-bottom:22px}
-  .dot{width:10px;height:10px;border-radius:50%;background:#81c995;box-shadow:0 0 12px #81c995}
-  h1{font-size:48px;line-height:1.12;font-weight:700;margin-bottom:14px;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
-  .artist{font-size:30px;color:#e8b655;font-weight:600;margin-bottom:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .album{font-size:22px;color:rgba(246,244,239,.68);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cover .fallback{font-size:clamp(18px,2.6vmin,28px);letter-spacing:.2em;color:#e8b655;text-transform:uppercase;font-weight:700}
+  .meta{flex:1;min-width:0;max-width:52vw}
+  .pill{display:inline-flex;align-items:center;gap:10px;padding:clamp(7px,1.1vmin,12px) clamp(14px,2vmin,22px);border-radius:999px;background:rgba(255,255,255,.09);border:1px solid rgba(255,255,255,.14);font-size:clamp(12px,1.7vmin,18px);letter-spacing:.14em;text-transform:uppercase;color:#81c995;font-weight:700;margin-bottom:clamp(16px,2.6vmin,28px)}
+  .dot{width:clamp(8px,1.2vmin,12px);height:clamp(8px,1.2vmin,12px);border-radius:50%;background:#81c995;box-shadow:0 0 14px #81c995}
+  h1{font-size:clamp(34px,6.2vmin,74px);line-height:1.08;font-weight:750;letter-spacing:-.02em;margin-bottom:clamp(10px,1.8vmin,20px);overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;text-shadow:0 4px 24px rgba(0,0,0,.45)}
+  .artist{font-size:clamp(22px,3.6vmin,44px);color:#e8b655;font-weight:600;margin-bottom:clamp(6px,1.2vmin,14px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .album{font-size:clamp(16px,2.4vmin,30px);color:rgba(246,244,239,.66);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   cast-media-player{position:fixed;width:1px;height:1px;opacity:0;pointer-events:none}
 </style>
 </head>
@@ -1234,14 +1318,14 @@ async def cast_receiver() -> str:
 <div class="scrim"></div>
 <div class="stage">
   <div class="art-wrap">
-    <div class="disc"></div>
+    <div class="disc" id="disc"></div>
     <div class="cover">
       <img id="cover" alt="">
       <div class="fallback" id="fallback">LIVE VINYL</div>
     </div>
   </div>
   <div class="meta">
-    <div class="pill"><span class="dot" id="pill-dot"></span><span id="pill-text">NOW SPINNING &middot; 256K LIVE</span></div>
+    <div class="pill"><span class="dot" id="pill-dot"></span><span id="pill-text">NOW SPINNING &middot; LIVE VINYL</span></div>
     <h1 id="title">Vinyl Turntable</h1>
     <div class="artist" id="artist">Live Analog Input</div>
     <div class="album" id="album"></div>
@@ -1403,8 +1487,18 @@ async function pollMeta() {
     const d = await r.json();
     const n = d.now_playing || {};
     latestNow = n;
-    document.getElementById('title').textContent = n.title || 'Vinyl Turntable';
-    document.getElementById('artist').textContent = n.artist || 'Live Analog Input';
+    const isSpinning = (d.mp3_listeners > 0) || Boolean(n.title);
+    const disc = document.getElementById('disc');
+    if (disc) disc.classList.toggle('paused', !isSpinning);
+    if (!reconnecting) {
+      if (isSpinning) {
+        setPill(hasLoadedOnce ? 'NOW SPINNING · 256K LIVE' : 'NOW SPINNING · LIVE VINYL', '#81c995');
+      } else {
+        setPill('TURNTABLE STANDBY', '#e8b655');
+      }
+    }
+    document.getElementById('title').textContent = n.title || (isSpinning ? 'Listening to Vinyl...' : 'Vinyl Turntable');
+    document.getElementById('artist').textContent = n.artist || (isSpinning ? 'Identifying Track...' : 'Drop a Record to Play');
     document.getElementById('album').textContent = n.album || '';
     if (n.has_art && n.art_version && n.art_version !== lastArtVer) {
       lastArtVer = n.art_version;
