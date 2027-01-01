@@ -1123,20 +1123,40 @@ def _cast_launch_sync(action: str, group_name: str) -> dict[str, Any]:
         if cast.app_id != settings.cast_app_id:
             log.info("Cast start: launching app %s on '%s'", settings.cast_app_id, group_name)
             cast.start_app(settings.cast_app_id)
-            deadline = time.monotonic() + 8.0
+            deadline = time.monotonic() + 12.0
             while cast.app_id != settings.cast_app_id and time.monotonic() < deadline:
                 time.sleep(0.2)
 
         stream_url = f"{settings.cast_public_url}/stream.mp3"
+        init_title = now_playing.get("title") or "Vinyl Turntable"
+        init_artist = now_playing.get("artist") or "Live Analog Input"
+        init_album = now_playing.get("album") or ""
+        init_meta: dict[str, Any] = {
+            "metadataType": 3,  # MUSIC_TRACK
+            "title": init_title,
+            "artist": init_artist,
+            "subtitle": init_artist,
+            "albumName": init_album,
+        }
+        init_thumb = (
+            f"{settings.cast_public_url}/api/art/hq.jpg?v={now_playing.get('art_version', 0)}"
+            if cached_art_hq_jpeg or cached_art_jpeg
+            else None
+        )
         log.info("Cast start: loading %s on '%s' (app=%s)", stream_url, group_name, cast.app_id)
         custom_mc.play_media(
             stream_url,
             "audio/mpeg",
-            title=now_playing.get("title") or "Vinyl Turntable",
+            title=init_title,
+            thumb=init_thumb,
             stream_type="LIVE",
             autoplay=True,
+            metadata=init_meta,
         )
-        custom_mc.block_until_active(timeout=8)
+        try:
+            custom_mc.block_until_active(timeout=12)
+        except Exception as wait_exc:
+            log.warning("Cast start: play_media dispatched but block_until_active timed out (%s)", wait_exc)
         time.sleep(0.25)
         return {
             "ok": True,
@@ -1233,6 +1253,12 @@ const playerManager = context.getPlayerManager();
 playerManager.setMessageInterceptor(cast.framework.messages.MessageType.LOAD, req => {
   req.media.streamType = cast.framework.messages.StreamType.LIVE;
   delete req.media.duration;
+  if (!req.media.metadata) {
+    const m = new cast.framework.messages.MusicTrackMediaMetadata();
+    m.title = 'Vinyl Turntable';
+    m.artist = 'Live Analog Input';
+    req.media.metadata = m;
+  }
   return req;
 });
 
@@ -1241,11 +1267,50 @@ options.disableIdleTimeout = true;
 context.start(options);
 
 let lastArtVer = -1;
+let lastBroadcastKey = '';
+let latestNow = {};
+
+function broadcastCastMetadata(force) {
+  const mi = playerManager.getMediaInformation();
+  if (!mi) return;
+  const n = latestNow || {};
+  const title = n.title || 'Vinyl Turntable';
+  const artist = n.artist || 'Live Analog Input';
+  const album = n.album || '';
+  const artVer = (n.has_art && n.art_version) ? n.art_version : 0;
+  const key = title + '|' + artist + '|' + album + '|' + artVer;
+  if (!force && key === lastBroadcastKey) return;
+  lastBroadcastKey = key;
+
+  const meta = new cast.framework.messages.MusicTrackMediaMetadata();
+  meta.metadataType = cast.framework.messages.MetadataType.MUSIC_TRACK;
+  meta.title = title;
+  meta.artist = artist;
+  meta.subtitle = artist;
+  meta.albumName = album;
+  if (artVer) {
+    meta.images = [
+      new cast.framework.messages.Image(window.location.origin + '/api/art/hq.jpg?v=' + artVer)
+    ];
+  } else {
+    meta.images = [];
+  }
+  mi.metadata = meta;
+  try {
+    playerManager.broadcastStatus(true);
+  } catch (e) {}
+}
+
+playerManager.addEventListener(cast.framework.events.EventType.PLAYER_LOAD_COMPLETE, () => {
+  broadcastCastMetadata(true);
+});
+
 async function pollMeta() {
   try {
     const r = await fetch('/api/status', { cache: 'no-store' });
     const d = await r.json();
     const n = d.now_playing || {};
+    latestNow = n;
     document.getElementById('title').textContent = n.title || 'Vinyl Turntable';
     document.getElementById('artist').textContent = n.artist || 'Live Analog Input';
     document.getElementById('album').textContent = n.album || '';
@@ -1267,6 +1332,7 @@ async function pollMeta() {
       document.getElementById('fallback').style.display = 'block';
       document.getElementById('bg').style.opacity = '0';
     }
+    broadcastCastMetadata(false);
   } catch (e) {}
 }
 pollMeta();
