@@ -4,16 +4,20 @@
 #include "app_state.hpp"
 
 #include "esp_event.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/task.h"
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
 #include "mdns.h"
 
+#include <atomic>
 #include <cstring>
 
 static const char* TAG = "wifi_portal";
@@ -22,9 +26,12 @@ static constexpr const char* AP_SSID = "Turntable-Setup";
 static esp_netif_t* s_sta_netif = nullptr;
 static esp_netif_t* s_ap_netif = nullptr;
 static TaskHandle_t s_dns_task = nullptr;
-static int s_sta_retries = 0;
-static constexpr int MAX_STA_RETRIES = 12;
 static bool s_mdns_started = false;
+static bool s_wifi_started = false;
+static std::atomic<bool> s_has_saved_wifi{false};
+static std::atomic<bool> s_sta_connecting{false};
+static std::atomic<int64_t> s_disconnected_since_us{0};
+static std::atomic<int64_t> s_last_retry_us{0};
 
 // Minimal captive-portal DNS server: answers every A-record query with 192.168.4.1
 static void captive_dns_task(void*) {
@@ -139,13 +146,66 @@ void wifi_portal_start_ap() {
     ap_cfg.ap.max_connection = 4;
     ap_cfg.ap.authmode = WIFI_AUTH_OPEN;
 
-    esp_wifi_stop();
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap_cfg));
-    ESP_ERROR_CHECK(esp_wifi_start());
+    if (!s_wifi_started) {
+        ESP_ERROR_CHECK(esp_wifi_start());
+        s_wifi_started = true;
+    }
 
     start_captive_dns();
-    ESP_LOGW(TAG, "Setup hotspot active: SSID='%s' -> http://192.168.4.1", AP_SSID);
+    ESP_LOGW(TAG, "Setup hotspot active: SSID='%s' -> http://192.168.4.1 (STA auto-reconnect still running)", AP_SSID);
+}
+
+static void wifi_reconnect_task(void*) {
+    while (true) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        if (!s_has_saved_wifi.load(std::memory_order_relaxed)) {
+            continue;
+        }
+        auto& st = app_state();
+        if (st.wifi_connected.load(std::memory_order_relaxed)) {
+            continue;
+        }
+
+        const int64_t now_us = esp_timer_get_time();
+        int64_t disc_us = s_disconnected_since_us.load(std::memory_order_relaxed);
+        if (disc_us == 0) {
+            s_disconnected_since_us.store(now_us, std::memory_order_relaxed);
+            disc_us = now_us;
+        }
+
+        const int64_t offline_s = (now_us - disc_us) / 1'000'000LL;
+
+        // If Wi-Fi has been out >2 minutes, bring up fallback setup hotspot in APSTA mode
+        // while continuing to reconnect to the saved home router indefinitely!
+        if (offline_s >= 120 && !st.ap_mode.load(std::memory_order_relaxed)) {
+            ESP_LOGW(TAG, "Wi-Fi offline %lld s; enabling fallback APSTA setup hotspot while retrying STA",
+                     static_cast<long long>(offline_s));
+            wifi_portal_start_ap();
+            s_sta_connecting.store(false, std::memory_order_relaxed);
+        }
+
+        if (s_sta_connecting.load(std::memory_order_relaxed)) {
+            // Safety reset in case a connect attempt silently stalled >25s
+            if ((now_us - s_last_retry_us.load(std::memory_order_relaxed)) < 25'000'000LL) {
+                continue;
+            }
+            s_sta_connecting.store(false, std::memory_order_relaxed);
+        }
+
+        const int64_t retry_interval_us = st.ap_mode.load(std::memory_order_relaxed) ? 15'000'000LL : 4'000'000LL;
+        if ((now_us - s_last_retry_us.load(std::memory_order_relaxed)) >= retry_interval_us) {
+            s_last_retry_us.store(now_us, std::memory_order_relaxed);
+            s_sta_connecting.store(true, std::memory_order_relaxed);
+            ESP_LOGI(TAG, "Wi-Fi offline (%lld s); attempting STA reconnect...", static_cast<long long>(offline_s));
+            esp_err_t err = esp_wifi_connect();
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "esp_wifi_connect returned %s", esp_err_to_name(err));
+                s_sta_connecting.store(false, std::memory_order_relaxed);
+            }
+        }
+    }
 }
 
 static void wifi_event_handler(void*, esp_event_base_t base, int32_t id, void* data) {
@@ -153,7 +213,9 @@ static void wifi_event_handler(void*, esp_event_base_t base, int32_t id, void* d
 
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         esp_wifi_set_ps(WIFI_PS_NONE);
-        if (!st.ap_mode.load()) {
+        if (s_has_saved_wifi.load(std::memory_order_relaxed) && !st.wifi_connected.load(std::memory_order_relaxed)) {
+            s_last_retry_us.store(esp_timer_get_time(), std::memory_order_relaxed);
+            s_sta_connecting.store(true, std::memory_order_relaxed);
             esp_wifi_connect();
         }
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
@@ -161,31 +223,33 @@ static void wifi_event_handler(void*, esp_event_base_t base, int32_t id, void* d
         esp_wifi_set_ps(WIFI_PS_NONE);
         ESP_LOGI(TAG, "Wi-Fi STA associated (power-save OFF)");
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
-        st.wifi_connected.store(false);
-        if (st.ap_mode.load()) {
-            return;
-        }
-        if (s_sta_retries < MAX_STA_RETRIES) {
-            s_sta_retries++;
-            ESP_LOGW(TAG, "Wi-Fi disconnected; retry %d/%d", s_sta_retries, MAX_STA_RETRIES);
-            esp_wifi_connect();
-        } else {
-            ESP_LOGW(TAG, "Wi-Fi failed after %d retries; launching setup hotspot", MAX_STA_RETRIES);
-            wifi_portal_start_ap();
+        const bool was_connected = st.wifi_connected.exchange(false);
+        s_sta_connecting.store(false, std::memory_order_relaxed);
+        if (was_connected || s_disconnected_since_us.load(std::memory_order_relaxed) == 0) {
+            s_disconnected_since_us.store(esp_timer_get_time(), std::memory_order_relaxed);
+            ESP_LOGW(TAG, "Wi-Fi disconnected; background auto-reconnect active");
         }
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         auto* evt = static_cast<ip_event_got_ip_t*>(data);
         char ip_buf[32];
         snprintf(ip_buf, sizeof(ip_buf), IPSTR, IP2STR(&evt->ip_info.ip));
 
-        s_sta_retries = 0;
-        st.ap_mode.store(false);
+        const bool was_ap = st.ap_mode.exchange(false);
+        s_sta_connecting.store(false, std::memory_order_relaxed);
+        s_disconnected_since_us.store(0, std::memory_order_relaxed);
         st.wifi_connected.store(true);
         xSemaphoreTake(st.lock, portMAX_DELAY);
         st.ip_addr = ip_buf;
         xSemaphoreGive(st.lock);
 
-        // Keep Wi-Fi fully awake for real-time Sendspin audio & zero USB IRQ jitter
+        // If we had spun up the fallback setup hotspot during a long outage, shut it back down cleanly!
+        if (was_ap) {
+            ESP_LOGI(TAG, "Home Wi-Fi recovered! Disabling fallback setup hotspot");
+            esp_wifi_set_mode(WIFI_MODE_STA);
+        }
+
+        // Keep Wi-Fi fully awake on 802.11g/n for real-time audio & zero USB IRQ jitter
+        esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
         esp_wifi_set_ps(WIFI_PS_NONE);
 
         auto cfg = app_config_get();
@@ -211,11 +275,13 @@ void wifi_portal_init() {
 
     auto cfg = app_config_get();
     if (cfg.wifi_ssid.empty()) {
+        s_has_saved_wifi.store(false);
         ESP_LOGI(TAG, "No Wi-Fi SSID configured; starting setup hotspot");
         wifi_portal_start_ap();
         return;
     }
 
+    s_has_saved_wifi.store(true);
     wifi_config_t sta_cfg{};
     strncpy(reinterpret_cast<char*>(sta_cfg.sta.ssid), cfg.wifi_ssid.c_str(), sizeof(sta_cfg.sta.ssid) - 1);
     strncpy(reinterpret_cast<char*>(sta_cfg.sta.password), cfg.wifi_pass.c_str(), sizeof(sta_cfg.sta.password) - 1);
@@ -225,8 +291,16 @@ void wifi_portal_init() {
     ESP_ERROR_CHECK(esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta_cfg));
     ESP_ERROR_CHECK(esp_wifi_start());
+    s_wifi_started = true;
     esp_wifi_set_ps(WIFI_PS_NONE);
-    ESP_LOGI(TAG, "Connecting to Wi-Fi SSID '%s' (802.11g/n, power-save OFF)...", cfg.wifi_ssid.c_str());
+
+    // Watchdog task guarantees indefinite recovery after any Wi-Fi / router / power outage
+    if (xTaskCreatePinnedToCoreWithCaps(
+            wifi_reconnect_task, "wifi_reconn", 3072, nullptr, 2, nullptr, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        xTaskCreatePinnedToCore(wifi_reconnect_task, "wifi_reconn", 3072, nullptr, 2, nullptr, 0);
+    }
+    ESP_LOGI(TAG, "Connecting to Wi-Fi SSID '%s' (802.11g/n, power-save OFF, indefinite auto-reconnect)...",
+             cfg.wifi_ssid.c_str());
 }
 
 bool wifi_portal_is_connected() {
