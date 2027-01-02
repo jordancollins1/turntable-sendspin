@@ -146,8 +146,12 @@ void wifi_portal_start_ap() {
     ap_cfg.ap.max_connection = 4;
     ap_cfg.ap.authmode = WIFI_AUTH_OPEN;
 
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap_cfg));
+    if (esp_wifi_set_mode(WIFI_MODE_APSTA) != ESP_OK) {
+        ESP_LOGW(TAG, "esp_wifi_set_mode(APSTA) failed");
+    }
+    if (esp_wifi_set_config(WIFI_IF_AP, &ap_cfg) != ESP_OK) {
+        ESP_LOGW(TAG, "esp_wifi_set_config(AP) failed");
+    }
     if (!s_wifi_started) {
         ESP_ERROR_CHECK(esp_wifi_start());
         s_wifi_started = true;
@@ -212,6 +216,7 @@ static void wifi_event_handler(void*, esp_event_base_t base, int32_t id, void* d
     auto& st = app_state();
 
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
+        esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
         esp_wifi_set_ps(WIFI_PS_NONE);
         if (s_has_saved_wifi.load(std::memory_order_relaxed) && !st.wifi_connected.load(std::memory_order_relaxed)) {
             s_last_retry_us.store(esp_timer_get_time(), std::memory_order_relaxed);
@@ -223,12 +228,20 @@ static void wifi_event_handler(void*, esp_event_base_t base, int32_t id, void* d
         esp_wifi_set_ps(WIFI_PS_NONE);
         ESP_LOGI(TAG, "Wi-Fi STA associated (power-save OFF)");
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        auto* disc = static_cast<wifi_event_sta_disconnected_t*>(data);
         const bool was_connected = st.wifi_connected.exchange(false);
         s_sta_connecting.store(false, std::memory_order_relaxed);
         if (was_connected || s_disconnected_since_us.load(std::memory_order_relaxed) == 0) {
             s_disconnected_since_us.store(esp_timer_get_time(), std::memory_order_relaxed);
-            ESP_LOGW(TAG, "Wi-Fi disconnected; background auto-reconnect active");
+            ESP_LOGW(TAG, "Wi-Fi disconnected (reason=%u); background auto-reconnect active",
+                     disc ? static_cast<unsigned>(disc->reason) : 0U);
         }
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
+        st.wifi_connected.store(false);
+        s_sta_connecting.store(false, std::memory_order_relaxed);
+        s_disconnected_since_us.store(esp_timer_get_time(), std::memory_order_relaxed);
+        ESP_LOGW(TAG, "Wi-Fi lost DHCP IP; forcing clean reconnect");
+        esp_wifi_disconnect();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         auto* evt = static_cast<ip_event_got_ip_t*>(data);
         char ip_buf[32];
@@ -272,6 +285,7 @@ void wifi_portal_init() {
 
     ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, nullptr, nullptr));
     ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, nullptr, nullptr));
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_LOST_IP, &wifi_event_handler, nullptr, nullptr));
 
     auto cfg = app_config_get();
     if (cfg.wifi_ssid.empty()) {
@@ -288,10 +302,11 @@ void wifi_portal_init() {
     sta_cfg.sta.threshold.authmode = cfg.wifi_pass.empty() ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta_cfg));
     ESP_ERROR_CHECK(esp_wifi_start());
     s_wifi_started = true;
+    // esp_wifi_set_protocol() MUST be called AFTER esp_wifi_start() (otherwise returns ESP_ERR_WIFI_NOT_STARTED!)
+    esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
     esp_wifi_set_ps(WIFI_PS_NONE);
 
     // Watchdog task guarantees indefinite recovery after any Wi-Fi / router / power outage
